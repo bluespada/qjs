@@ -474,6 +474,9 @@ func (r *Runtime) Close() {
 	if r.sharedName != "" {
 		sharedProxies.Delete(r.sharedName)
 		r.sharedName = ""
+	} else if r.wrt != nil {
+		_ = r.wrt.Close(r.option.Context)
+		r.wrt = nil
 	}
 
 	// Clear references
