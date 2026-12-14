@@ -732,3 +732,123 @@ func TestSharedRuntimeRecoversFromInstantiationError(t *testing.T) {
 	defer v.Free()
 	assert.Equal(t, int32(42), v.Int32())
 }
+
+// TestEvalReturnsErrorWhenContextCanceledDuringEvaluation pins that closing the
+// module from context cancellation surfaces as an Eval error and cleanup does
+// not panic over it.
+func TestEvalReturnsErrorWhenContextCanceledDuringEvaluation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	rt, err := qjs.New(qjs.Option{Context: ctx, CloseOnContextDone: true})
+	require.NoError(t, err)
+
+	rt.Context().SetFunc("stop", func(this *qjs.This) (*qjs.Value, error) {
+		v := this.Context().NewInt32(1)
+		cancel()
+
+		return v, nil
+	})
+
+	v, err := rt.Context().Eval("loop.js", qjs.Code("stop(); while (true) {}"))
+	assert.Nil(t, v)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.NotPanics(t, func() { rt.Close() })
+}
+
+// TestContextCanceledBeforeCallReturnsError pins that Eval, Load and Compile
+// return the context error when the module closes before the operation runs.
+func TestContextCanceledBeforeCallReturnsError(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(rt *qjs.Runtime) error
+	}{
+		{
+			name: "Eval",
+			run: func(rt *qjs.Runtime) error {
+				_, err := rt.Context().Eval("test.js", qjs.Code("1 + 1"))
+				return err
+			},
+		},
+		{
+			name: "Load",
+			run: func(rt *qjs.Runtime) error {
+				_, err := rt.Context().Load("test.js", qjs.Code("1 + 1"))
+				return err
+			},
+		},
+		{
+			name: "Compile",
+			run: func(rt *qjs.Runtime) error {
+				_, err := rt.Context().Compile("test.js", qjs.Code("1 + 1"))
+				return err
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			rt, err := qjs.New(qjs.Option{Context: ctx, CloseOnContextDone: true})
+			require.NoError(t, err)
+			defer rt.Close()
+
+			cancel()
+
+			assert.NotPanics(t, func() {
+				err = tc.run(rt)
+			})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
+// TestEvalReturnsDeadlineExceededWhenContextExpires pins that a context
+// deadline reaches the caller as DeadlineExceeded.
+func TestEvalReturnsDeadlineExceededWhenContextExpires(t *testing.T) {
+	warm, err := qjs.New(qjs.Option{CloseOnContextDone: true})
+	require.NoError(t, err)
+	defer warm.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	rt, err := qjs.New(qjs.Option{Context: ctx, CloseOnContextDone: true})
+	require.NoError(t, err)
+
+	v, err := rt.Context().Eval("loop.js", qjs.Code("while (true) {}"))
+	assert.Nil(t, v)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.NotPanics(t, func() { rt.Close() })
+}
+
+// TestFreeAfterCanceledModuleDoesNotPanic pins that value and handle cleanup
+// stay safe once context cancellation has closed the wasm module.
+func TestFreeAfterCanceledModuleDoesNotPanic(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	rt, err := qjs.New(qjs.Option{Context: ctx, CloseOnContextDone: true})
+	require.NoError(t, err)
+
+	qctx := rt.Context()
+	value := qctx.NewInt32(7)
+	atom := qctx.NewAtom("marker")
+	handle := qctx.NewStringHandle("payload")
+	qctx.SetFunc("stop", func(this *qjs.This) (*qjs.Value, error) {
+		v := this.Context().NewInt32(1)
+		cancel()
+
+		return v, nil
+	})
+
+	_, err = qctx.Eval("loop.js", qjs.Code("stop(); while (true) {}"))
+	require.Error(t, err)
+
+	assert.NotPanics(t, func() {
+		value.Free()
+		atom.Free()
+		qctx.FreePropertyEnum(0)
+		handle.Free()
+		rt.Close()
+	})
+}

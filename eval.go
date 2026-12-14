@@ -1,50 +1,109 @@
 package qjs
 
-import "errors"
+import (
+	"context"
+	"errors"
+	"fmt"
+)
 
-func load(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
+func contextErrorFromPanic(r any) error {
+	err, ok := r.(error)
+	if !ok {
+		return nil
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+
+	return nil
+}
+
+func load(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err error) {
 	if file == "" {
 		return nil, ErrInvalidFileName
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
+				value = nil
+				err = fmt.Errorf("failed to load %s: %w", file, ctxErr)
+
+				return
+			}
+
+			panic(r)
+		}
+	}()
 
 	// Module: Force TypeModule() since load only works with modules
 	flags = append(flags, TypeModule())
 	option := createEvalOption(c, file, flags...)
 
-	evalOptions := option.Handle()
-
 	defer option.Free()
 
+	evalOptions := option.Handle()
 	result := c.Call("QJS_Load", c.Raw(), evalOptions)
 
 	return normalizeJsValue(c, result)
 }
 
-func eval(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
+func eval(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err error) {
 	if file == "" {
 		return nil, ErrInvalidFileName
 	}
 
+	defer func() {
+		if r := recover(); r != nil {
+			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
+				value = nil
+				err = fmt.Errorf("failed to evaluate %s: %w", file, ctxErr)
+
+				return
+			}
+
+			panic(r)
+		}
+	}()
+
 	option := createEvalOption(c, file, flags...)
 
-	evalOptions := option.Handle()
 	defer option.Free()
 
+	evalOptions := option.Handle()
 	result := c.Call("QJS_Eval", c.Raw(), evalOptions)
 
 	return normalizeJsValue(c, result)
 }
 
-func compile(c *Context, file string, flags ...EvalOptionFunc) (_ []byte, err error) {
+func compile(c *Context, file string, flags ...EvalOptionFunc) (out []byte, err error) {
 	if file == "" {
 		return nil, ErrInvalidFileName
 	}
 
+	defer func() {
+		if r := recover(); r != nil {
+			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
+				out = nil
+				err = fmt.Errorf("failed to compile %s: %w", file, ctxErr)
+
+				return
+			}
+
+			panic(r)
+		}
+	}()
+
 	option := createEvalOption(c, file, flags...)
 
-	evalOptions := option.Handle()
 	defer option.Free()
 
+	evalOptions := option.Handle()
 	packed, err := normalizePackedResult(c, c.Call("QJS_Compile2", c.Raw(), evalOptions))
 	if err != nil {
 		return nil, err
