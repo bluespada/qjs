@@ -67,6 +67,34 @@ func compilationContext(ctx context.Context) context.Context {
 	return experimental.WithCompilationWorkers(ctx, stdruntime.GOMAXPROCS(0))
 }
 
+func moduleConfig(option Option, name string) wazero.ModuleConfig {
+	config := wazero.NewModuleConfig().
+		WithStartFunctions(option.StartFunctionName).
+		WithStdout(option.Stdout).
+		WithStderr(option.Stderr)
+
+	if name != "" {
+		config = config.WithName(name)
+	}
+
+	if !option.DisableClock {
+		config = config.
+			WithSysWalltime().
+			WithSysNanotime().
+			WithSysNanosleep()
+	}
+
+	switch {
+	case option.DisableFS:
+	case option.FS != nil:
+		config = config.WithFSConfig(wazero.NewFSConfig().WithFSMount(option.FS, "/"))
+	default:
+		config = config.WithFSConfig(wazero.NewFSConfig().WithDirMount(option.CWD, "/"))
+	}
+
+	return config
+}
+
 func canUseSharedRuntime(option Option, customProxy bool) bool {
 	return !customProxy &&
 		!option.CloseOnContextDone &&
@@ -202,22 +230,10 @@ func newSharedRuntimeInstance(option Option, proxyRegistry *ProxyRegistry) (*Run
 	moduleName := fmt.Sprintf("qjs-%d", sharedModuleSeq.Add(1))
 	sharedProxies.Store(moduleName, proxy)
 
-	fsConfig := wazero.
-		NewFSConfig().
-		WithDirMount(option.CWD, "/")
-
 	module, err := wrt.InstantiateModule(
 		option.Context,
 		compiled,
-		wazero.NewModuleConfig().
-			WithName(moduleName).
-			WithStartFunctions(option.StartFunctionName).
-			WithSysWalltime().
-			WithSysNanotime().
-			WithSysNanosleep().
-			WithFSConfig(fsConfig).
-			WithStdout(option.Stdout).
-			WithStderr(option.Stderr),
+		moduleConfig(option, moduleName),
 	)
 	if err != nil {
 		sharedProxies.Delete(moduleName)
@@ -316,20 +332,10 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to setup host module: %w", err)
 	}
 
-	fsConfig := wazero.
-		NewFSConfig().
-		WithDirMount(runtime.option.CWD, "/")
 	if runtime.module, err = runtime.wrt.InstantiateModule(
 		option.Context,
 		instanceModule,
-		wazero.NewModuleConfig().
-			WithStartFunctions(option.StartFunctionName).
-			WithSysWalltime().
-			WithSysNanotime().
-			WithSysNanosleep().
-			WithFSConfig(fsConfig).
-			WithStdout(option.Stdout).
-			WithStderr(option.Stderr),
+		moduleConfig(option, ""),
 	); err != nil {
 		return nil, fmt.Errorf("failed to instantiate module: %w", err)
 	}

@@ -303,3 +303,98 @@ func TestEvalOptionDoesNotLeakWasmMemory(t *testing.T) {
 	assert.LessOrEqual(t, growth, int64(pageSize),
 		"%d evals may not add more than one wasm page", iterations)
 }
+
+func TestRuntimeFSAccess(t *testing.T) {
+	t.Run("DefaultMountsCWD", func(t *testing.T) {
+		rt, ctx := setupTestContext(t)
+		defer rt.Close()
+
+		v, err := ctx.Eval("fs.js", qjs.Code("std.loadFile('go.mod')"))
+		require.NoError(t, err)
+		defer v.Free()
+
+		assert.Contains(t, v.String(), "module github.com/bluespada/qjs")
+	})
+
+	t.Run("DefaultCWDIsWritable", func(t *testing.T) {
+		rt, err := qjs.New(qjs.Option{CWD: t.TempDir()})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		v, err := rt.Context().Eval("fs.js", qjs.Code(
+			`(() => { const f = std.open('probe.txt', 'w'); if (f === null) return false; f.puts('ok'); f.close(); return std.loadFile('probe.txt') === 'ok'; })()`,
+		))
+		require.NoError(t, err)
+		defer v.Free()
+
+		assert.True(t, v.Bool())
+	})
+
+	t.Run("DisableFSBlocksCWD", func(t *testing.T) {
+		rt, err := qjs.New(qjs.Option{DisableFS: true})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		v, err := rt.Context().Eval("fs.js", qjs.Code("std.loadFile('go.mod')"))
+		require.NoError(t, err)
+		defer v.Free()
+
+		assert.True(t, v.IsNull())
+	})
+
+	t.Run("FSMountReplacesCWD", func(t *testing.T) {
+		rt, err := qjs.New(qjs.Option{FS: os.DirFS("testdata")})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		ctx := rt.Context()
+
+		v, err := ctx.Eval("fs.js", qjs.Code("std.loadFile('01_global/04_result_number.js')"))
+		require.NoError(t, err)
+		defer v.Free()
+		assert.Equal(t, "1 + 2;\n", v.String())
+
+		outside, err := ctx.Eval("fs.js", qjs.Code("std.loadFile('go.mod')"))
+		require.NoError(t, err)
+		defer outside.Free()
+		assert.True(t, outside.IsNull())
+	})
+
+	t.Run("FSMountIsReadOnly", func(t *testing.T) {
+		rt, err := qjs.New(qjs.Option{FS: os.DirFS("testdata")})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		v, err := rt.Context().Eval("fs.js", qjs.Code("std.open('write.txt', 'w') === null"))
+		require.NoError(t, err)
+		defer v.Free()
+
+		assert.True(t, v.Bool())
+	})
+}
+
+func TestRuntimeClockOption(t *testing.T) {
+	t.Run("DisabledUsesFakeClock", func(t *testing.T) {
+		rt, err := qjs.New(qjs.Option{DisableClock: true})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		v, err := rt.Context().Eval("clock.js", qjs.Code("Date.now()"))
+		require.NoError(t, err)
+		defer v.Free()
+
+		assert.GreaterOrEqual(t, v.Int64(), int64(1640995200000))
+		assert.Less(t, v.Int64(), int64(1640995201000))
+	})
+
+	t.Run("EnabledUsesWallClock", func(t *testing.T) {
+		rt, ctx := setupTestContext(t)
+		defer rt.Close()
+
+		v, err := ctx.Eval("clock.js", qjs.Code("Date.now()"))
+		require.NoError(t, err)
+		defer v.Free()
+
+		assert.Greater(t, v.Int64(), int64(1640995200000))
+	})
+}

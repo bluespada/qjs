@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 )
 
@@ -47,6 +48,12 @@ type Option struct {
 	ProxyFunction      any
 	Stdout             io.Writer
 	Stderr             io.Writer
+	// FS mounts a read-only filesystem at "/" in place of CWD. DisableFS removes
+	// filesystem access and wins over FS and CWD. DisableClock drops the wall
+	// clock, monotonic clock, and sleep host functions.
+	FS           fs.FS
+	DisableFS    bool
+	DisableClock bool
 }
 
 // EvalOption configures JavaScript evaluation behavior in QuickJS context.
