@@ -607,9 +607,10 @@ func jsFuncToGo[T any](
 		return v, err
 	}
 
-	ctx := input.Context()
+	funcInput := input.Clone()
+	ctx := funcInput.Context()
 	goFunc := func(args []reflect.Value) (results []reflect.Value) {
-		return createJsFunctionHandler(ctx, input, tracker, fnType, args)
+		return createJsFunctionHandler(ctx, funcInput, tracker, fnType, args)
 	}
 
 	fn := reflect.MakeFunc(fnType, goFunc)
