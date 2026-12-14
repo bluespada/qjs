@@ -21,11 +21,6 @@ func (c *Context) Call(name string, args ...uint64) *Value {
 	return c.NewValue(c.runtime.Call(name, args...))
 }
 
-// CallUnPack delegates function calls and unpacks the result.
-func (c *Context) CallUnPack(name string, args ...uint64) (uint32, uint32) {
-	return c.runtime.CallUnPack(name, args...)
-}
-
 // FreeHandle releases memory associated with the given handle pointer.
 func (c *Context) FreeHandle(ptr uint64) {
 	c.runtime.FreeHandle(ptr)
@@ -59,15 +54,16 @@ func (c *Context) NewProxyValue(v any) *Value {
 }
 
 // NewStringHandle creates a Value from a string using runtime handle.
-func (c *Context) NewStringHandle(v string) *Value {
-	handle := c.runtime.NewStringHandle(v)
-
-	return c.NewValue(handle)
+// NewStringHandle allocates a null-terminated copy of v in WebAssembly memory.
+// The result is a raw handle, not a JSValue: release it with Free().
+func (c *Context) NewStringHandle(v string) *Handle {
+	return c.runtime.NewStringHandle(v)
 }
 
-// NewBytes creates a Value from a byte slice.
-func (c *Context) NewBytes(v []byte) *Value {
-	return c.NewValue(c.runtime.NewBytesHandle(v))
+// NewBytes allocates a copy of v in WebAssembly memory.
+// The result is a raw handle, not a JSValue: release it with Free().
+func (c *Context) NewBytes(v []byte) *Handle {
+	return c.runtime.NewBytesHandle(v)
 }
 
 // String returns the string representation of the Context.
@@ -108,10 +104,15 @@ func (c *Context) Global() *Value {
 func (c *Context) SetFunc(name string, fn Function) {
 	jsFn := c.Function(fn)
 	global := c.Global()
-	global.SetPropertyStr(name, jsFn)
+	global.setPropertyStrConsume(name, jsFn)
 }
 
 // SetAsyncFunc sets an async function with given name in the global object.
+//
+// fn runs on the goroutine that owns the runtime. It may start background work on
+// another goroutine, but that goroutine must not touch the runtime: capture the
+// *This and call Promise().Resolve from the owning goroutine once the work is done.
+// See the Runtime documentation for why this is a hard constraint.
 func (c *Context) SetAsyncFunc(name string, fn AsyncFunction) {
 	jsFn := c.Function(func(this *This) (*Value, error) {
 		fn(this)
@@ -119,7 +120,7 @@ func (c *Context) SetAsyncFunc(name string, fn AsyncFunction) {
 		return this.context.NewUndefined(), nil
 	}, true)
 	global := c.Global()
-	global.SetPropertyStr(name, jsFn)
+	global.setPropertyStrConsume(name, jsFn)
 }
 
 // ParseJSON parses given JSON string and returns an object value.
@@ -200,6 +201,7 @@ func (c *Context) NewFloat64(v float64) *Value {
 // NewString creates a new JavaScript string value.
 func (c *Context) NewString(v string) *Value {
 	str := c.NewStringHandle(v)
+	defer str.Free()
 
 	return c.Call("QJS_NewString", c.Raw(), str.Raw())
 }
@@ -269,7 +271,7 @@ func (c *Context) NewArrayBuffer(binaryData []byte) *Value {
 func (c *Context) NewError(e error) *Value {
 	errString := c.NewString(e.Error())
 	errVal := c.Call("JS_NewError", c.Raw())
-	errVal.SetPropertyStr("message", errString)
+	errVal.setPropertyStrConsume("message", errString)
 
 	return errVal
 }

@@ -76,7 +76,7 @@ func (a Atom) String() string {
 	result := a.context.Call("QJS_AtomToCString", a.context.Raw(), a.Raw())
 	defer result.handle.Free()
 
-	return result.handle.String()
+	return result.handle.StringOwned()
 }
 
 func (a Atom) ToValue() *Value {
@@ -231,11 +231,21 @@ func (v *Value) GetOwnPropertyNames() (_ []string, err error) {
 }
 
 func (v *Value) GetOwnProperties() []OwnProperty {
-	ptr, entriesCount := v.context.CallUnPack(
-		"QJS_GetOwnPropertyNames",
-		v.Ctx(),
-		v.Raw(),
-	)
+	packed := v.context.Call("QJS_GetOwnPropertyNames", v.Ctx(), v.Raw())
+	// The packed header is a libc allocation we own and the only handle on the array
+	// address, so it has to be released here.
+	defer packed.handle.Free()
+
+	if packed.Raw() == 0 {
+		return []OwnProperty{}
+	}
+
+	ptr, entriesCount := v.context.runtime.mem.UnpackPtr(packed.Raw())
+
+	// The array itself belongs to the QuickJS allocator, so it goes back through
+	// js_free rather than libc free. The atoms stay owned by the returned values.
+	defer v.context.FreePropertyEnum(uint64(ptr))
+
 	if entriesCount == 0 {
 		return []OwnProperty{}
 	}
@@ -265,26 +275,39 @@ func (v *Value) GetOwnProperties() []OwnProperty {
 		}
 	}
 
-	v.context.FreeHandle(uint64(ptr))
-
 	return property
+}
+
+// FreePropertyEnum releases a JSPropertyEnum array allocated by QuickJS.
+// The array is a QuickJS allocation, so it goes back through js_free rather than
+// libc free. The atoms it carried stay owned by the values built from it.
+func (c *Context) FreePropertyEnum(addr uint64) {
+	c.Call("QJS_FreePropertyEnum", c.Raw(), addr)
 }
 
 func (v *Value) GetProperty(name *Value) *Value {
 	atom := v.Call("JS_ValueToAtom", v.Ctx(), name.Raw())
+	// JS_ValueToAtom leases an owned atom, and it is a JSAtom rather than a
+	// JSValue, so it must be released with JS_FreeAtom.
+	defer Atom{context: v.context, Value: atom}.Free()
 
 	return v.Call("JS_GetProperty", v.Ctx(), v.Raw(), atom.Raw())
 }
 
 func (v *Value) SetProperty(name, val *Value) {
 	atom := v.Call("JS_ValueToAtom", v.Ctx(), name.Raw())
-	v.Call("JS_SetProperty", v.Ctx(), v.Raw(), atom.Raw(), val.Raw())
+	// JS_ValueToAtom leases an owned atom, and it is a JSAtom rather than a
+	// JSValue, so it must be released with JS_FreeAtom.
+	defer Atom{context: v.context, Value: atom}.Free()
+
+	// JS_SetProperty takes ownership of val, so hand it a reference of its own.
+	v.Call("JS_SetProperty", v.Ctx(), v.Raw(), atom.Raw(), val.Clone().Raw())
 }
 
 // GetPropertyStr returns the value of the property with the given name.
 func (v *Value) GetPropertyStr(name string) *Value {
 	nameVal := v.context.NewStringHandle(name)
-	defer v.context.FreeHandle(nameVal.Raw())
+	defer nameVal.Free()
 
 	return v.Call("JS_GetPropertyStr", v.Ctx(), v.Raw(), nameVal.Raw())
 }
@@ -293,7 +316,10 @@ func (v *Value) GetPropertyStr(name string) *Value {
 func (v *Value) SetPropertyStr(name string, val *Value) {
 	if val != nil {
 		nameVal := v.context.NewStringHandle(name)
-		v.Call("JS_SetPropertyStr", v.Ctx(), v.Raw(), nameVal.Raw(), val.Raw())
+		defer nameVal.Free()
+
+		// JS_SetPropertyStr takes ownership of val, so hand it a reference of its own.
+		v.Call("JS_SetPropertyStr", v.Ctx(), v.Raw(), nameVal.Raw(), val.Clone().Raw())
 	}
 }
 
@@ -358,7 +384,8 @@ func (v *Value) InvokeJS(fname string, args ...*Value) (*Value, error) {
 
 // SetPropertyIndex sets the value of the property with the given index.
 func (v *Value) SetPropertyIndex(index int64, val *Value) {
-	v.Call("JS_SetPropertyUint32", v.Ctx(), v.Raw(), uint64(index), val.Raw())
+	// JS_SetPropertyUint32 takes ownership of val, so hand it a reference of its own.
+	v.Call("JS_SetPropertyUint32", v.Ctx(), v.Raw(), uint64(index), val.Clone().Raw())
 }
 
 // GetPropertyIndex returns the value of the property with the given index.
@@ -382,9 +409,10 @@ func (v *Value) ByteLen() int64 {
 // ToByteArray returns the byte array of the ArrayBuffer.
 func (v *Value) ToByteArray() []byte {
 	v2 := v.Clone()
+	defer v2.Free()
 
 	result := v2.context.Call("QJS_GetArrayBuffer", v2.context.Raw(), v2.Raw())
-	defer result.Free()
+	defer result.handle.Free()
 
 	return result.handle.Bytes()
 }
@@ -586,6 +614,9 @@ func (v *Value) ForEach(fn func(key *Value, value *Value)) {
 	}
 }
 
+// Bytes reads the packed payload without releasing it. The returned bytes are a copy.
+// Use for payloads owned elsewhere, such as an ArrayBuffer's backing store; for
+// bytecode from Compile, the payload is owned and released by compile itself.
 func (v *Value) Bytes() []byte {
 	return v.handle.Bytes()
 }
@@ -594,7 +625,7 @@ func (v *Value) String() string {
 	result := v.Call("QJS_ToCString", v.Ctx(), v.Raw())
 	defer result.handle.Free()
 
-	return result.handle.String()
+	return result.handle.StringOwned()
 }
 
 // JSONStringify returns the JSON string representation of the value.
@@ -609,7 +640,7 @@ func (v *Value) JSONStringify() (_ string, err error) {
 	result := v.Call("QJS_JSONStringify", v.Ctx(), v.Raw())
 	defer result.handle.Free()
 
-	return result.handle.String(), nil
+	return result.handle.StringOwned(), nil
 }
 
 // DateTime returns the date value of the value.
@@ -722,4 +753,40 @@ func (v *Value) CallConstructor(args ...*Value) *Value {
 	jsCallArgs := []uint64{v.Ctx(), v.Raw(), argc, argvPtr}
 
 	return v.Call("JS_CallConstructor", jsCallArgs...)
+}
+
+// The Consume variants transfer one reference to QuickJS instead of duplicating it.
+// They exist for internal call sites that build a value purely to hand it over;
+// using them avoids both the duplicate and the leak that would follow if such a site
+// were switched to the public (non-consuming) setters.
+
+// setPropertyStrConsume stores val under name and transfers ownership to QuickJS.
+// The caller's handle is invalidated, so a later Free or use is a no-op.
+func (v *Value) setPropertyStrConsume(name string, val *Value) {
+	if val == nil {
+		return
+	}
+
+	nameVal := v.context.NewStringHandle(name)
+	defer nameVal.Free()
+
+	v.Call("JS_SetPropertyStr", v.Ctx(), v.Raw(), nameVal.Raw(), val.Raw())
+
+	if val.handle != nil {
+		val.handle.raw = 0
+	}
+}
+
+// setPropertyIndexConsume stores val at index and transfers ownership to QuickJS.
+// The caller's handle is invalidated, so a later Free or use is a no-op.
+func (v *Value) setPropertyIndexConsume(index int64, val *Value) {
+	if val == nil {
+		return
+	}
+
+	v.Call("JS_SetPropertyUint32", v.Ctx(), v.Raw(), uint64(index), val.Raw())
+
+	if val.handle != nil {
+		val.handle.raw = 0
+	}
 }

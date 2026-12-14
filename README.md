@@ -1,29 +1,18 @@
 # QJS - JavaScript in Go with QuickJS and Wazero
 
 <p align="center">
-  <a href="https://pkg.go.dev/github.com/fastschema/qjs#section-readme" target="_blank" rel="noopener">
+  <a href="https://pkg.go.dev/github.com/bluespada/qjs#section-readme" target="_blank" rel="noopener">
     <img src="https://img.shields.io/badge/go.dev-reference-blue?logo=go&logoColor=white" alt="Go.Dev reference" />
   </a>
-  <a href="https://goreportcard.com/report/github.com/fastschema/qjs" target="_blank" rel="noopener">
-    <img src="https://goreportcard.com/badge/github.com/fastschema/qjs" alt="go report card" />
+  <a href="https://goreportcard.com/report/github.com/bluespada/qjs" target="_blank" rel="noopener">
+    <img src="https://goreportcard.com/badge/github.com/bluespada/qjs" alt="go report card" />
   </a>
-  <a href="https://codecov.io/gh/fastschema/qjs/branch/master" >
-    <img src="https://codecov.io/gh/fastschema/qjs/branch/master/graph/badge.svg?token=yluqOtL5z0"/>
-  </a>
-  <a href="https://github.com/fastschema/qjs/actions" target="_blank" rel="noopener">
-    <img src="https://github.com/fastschema/qjs/actions/workflows/ci.yml/badge.svg" alt="test status" />
+  <a href="https://github.com/bluespada/qjs/actions" target="_blank" rel="noopener">
+    <img src="https://github.com/bluespada/qjs/actions/workflows/ci.yml/badge.svg" alt="test status" />
   </a>
   <a href="https://opensource.org/licenses/MIT" target="_blank" rel="noopener">
     <img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="MIT license" />
   </a>
-</p>
-<p align="center">
-	<a href="https://app.fossa.com/projects/git%2Bgithub.com%2Ffastschema%2Fqjs?ref=badge_shield&issueType=license" alt="FOSSA Status">
-		<img src="https://app.fossa.com/api/projects/git%2Bgithub.com%2Ffastschema%2Fqjs.svg?type=shield&issueType=license"/>
-	</a>
-	<a href="https://app.fossa.com/projects/git%2Bgithub.com%2Ffastschema%2Fqjs?ref=badge_shield&issueType=security" alt="FOSSA Status">
-		<img src="https://app.fossa.com/api/projects/git%2Bgithub.com%2Ffastschema%2Fqjs.svg?type=shield&issueType=security"/>
-	</a>
 </p>
 
 QJS is a CGO-Free, modern, secure JavaScript runtime for Go applications, built on the powerful QuickJS engine and Wazero WebAssembly runtime.
@@ -145,7 +134,7 @@ import (
 	"log"
 	"net/http"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 )
 
 func must[T any](val T, err error) T {
@@ -216,11 +205,20 @@ func main() {
 **Awaiting a promise**
 
 ```go
+// A Runtime belongs to a single goroutine. Background work may run elsewhere, but
+// every call into the runtime must be made on the goroutine that owns it.
+var pending *qjs.This
+
+workDone := make(chan struct{})
+
 ctx.SetAsyncFunc("asyncFunction", func(this *qjs.This) {
+	pending = this
+
 	go func() {
+		defer close(workDone)
+
+		// Blocking work only: no runtime calls from this goroutine
 		time.Sleep(100 * time.Millisecond)
-		result := this.Context().NewString("Async result from Go!")
-		this.Promise().Resolve(result)
 	}()
 })
 
@@ -236,6 +234,13 @@ if err != nil {
 	log.Fatal("Eval error:", err)
 }
 defer result.Free()
+
+<-workDone
+
+// Resolve on the owning goroutine
+resolved := ctx.NewString("Async result from Go!")
+pending.Promise().Resolve(resolved)
+resolved.Free()
 
 mainFunc := result.GetPropertyStr("main")
 
@@ -490,7 +495,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 )
 
 type Post struct {
@@ -577,7 +582,7 @@ import (
 	"log"
 	"sync"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 )
 
 func main() {
@@ -634,15 +639,15 @@ func main() {
 ## Installation
 
 ```bash
-go get github.com/fastschema/qjs
+go get github.com/bluespada/qjs
 ```
 
 
 ```go
-import "github.com/fastschema/qjs"
+import "github.com/bluespada/qjs"
 ```
 
-**Compatible with Go 1.22.0+**
+**Compatible with Go 1.27.0+**
 
 ## Architecture
 
@@ -770,7 +775,7 @@ defer result.Free()
 
 ### Prerequisites
 
-- Go 1.23.0+
+- Go 1.27.0+
 - WASI SDK (for WebAssembly compilation)
 - CMake 3.16+
 - Make
@@ -781,7 +786,7 @@ defer result.Free()
 
 ```bash
 # Clone with submodules
-git clone --recursive https://github.com/fastschema/qjs.git
+git clone --recursive https://github.com/bluespada/qjs.git
 cd qjs
 
 # Install WASI SDK (Linux/macOS)
@@ -805,7 +810,7 @@ go test ./...
 
 We'd love your help making QJS better! Here's how:
 
-1. **Found a bug?** [Open an issue](https://github.com/fastschema/qjs/issues).
+1. **Found a bug?** [Open an issue](https://github.com/bluespada/qjs/issues).
 2. **Want a feature?** Start a discussion.
 3. **Ready to code?** Fork, branch, test, and submit a PR.
 4. **Review PRs** - help review and test contributions.
@@ -813,9 +818,9 @@ We'd love your help making QJS better! Here's how:
 
 ## Support & Community
 
-- **Documentation**: [GoDoc](https://godoc.org/github.com/fastschema/qjs)
-- **Issues**: [GitHub Issues](https://github.com/fastschema/qjs/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/fastschema/qjs/discussions)
+- **Documentation**: [GoDoc](https://godoc.org/github.com/bluespada/qjs)
+- **Issues**: [GitHub Issues](https://github.com/bluespada/qjs/issues)
+- **Discussions**: [GitHub Discussions](https://github.com/bluespada/qjs/discussions)
 
 **Getting Help:**
 1. Check existing issues and documentation.
@@ -848,7 +853,7 @@ Built on the shoulders of giants:
 **Ready to run JavaScript safely in your Go apps?**
 
 ```bash
-go get github.com/fastschema/qjs
+go get github.com/bluespada/qjs
 ```
 
-**Questions? Ideas? Contributions?** We're here to help → [Start a discussion](https://github.com/fastschema/qjs/discussions)
+**Questions? Ideas? Contributions?** We're here to help → [Start a discussion](https://github.com/bluespada/qjs/discussions)

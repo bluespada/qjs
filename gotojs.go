@@ -17,7 +17,7 @@ func ToJsValue(c *Context, v any) (*Value, error) {
 
 	if !jsVal.IsNull() && jsVal.IsObject() {
 		goValueType := reflect.TypeOf(v).String()
-		jsVal.SetPropertyStr("__go_type", c.NewString(goValueType))
+		jsVal.setPropertyStrConsume("__go_type", c.NewString(goValueType))
 		jsVal.SetPropertyStr("__registry_id", c.NewInt64(int64(c.runtime.registry.Register(v))))
 	}
 
@@ -113,7 +113,7 @@ func (tracker *Tracker[T]) GoMapToJs(
 				return newGoToJsErr("map key: "+keyStr, err)
 			}
 
-			obj.SetPropertyStr(keyStr, jsValue)
+			obj.setPropertyStrConsume(keyStr, jsValue)
 		}
 
 		return nil
@@ -434,7 +434,7 @@ func (tracker *Tracker[T]) addEmbeddedPrimitive(
 	}
 
 	prop, err := tracker.toJsValue(c, fieldValue.Interface())
-	obj.SetPropertyStr(fieldName, prop)
+	obj.setPropertyStrConsume(fieldName, prop)
 
 	return err
 }
@@ -463,7 +463,7 @@ func (tracker *Tracker[T]) processRegularFields(
 			return err
 		}
 
-		obj.SetPropertyStr(fieldName, prop)
+		obj.setPropertyStrConsume(fieldName, prop)
 	}
 
 	return nil
@@ -506,7 +506,7 @@ func (tracker *Tracker[T]) addStructMethodsToObject(
 			)
 		}
 
-		obj.SetPropertyStr(method.Name, jsMethod)
+		obj.setPropertyStrConsume(method.Name, jsMethod)
 	}
 
 	return nil
@@ -530,7 +530,7 @@ func (tracker *Tracker[T]) arrayLikeToJS(
 			return nil, newGoToJsErr(typeName+": "+GetGoTypeName(rval.Type()), err)
 		}
 
-		arr.SetPropertyIndex(int64(i), jsElem)
+		arr.setPropertyIndexConsume(int64(i), jsElem)
 	}
 
 	return arr.Value, nil

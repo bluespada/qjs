@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -532,16 +532,21 @@ func TestAsyncFunctions(t *testing.T) {
 
 	t.Run("async_function_with_goroutine", func(t *testing.T) {
 		_, ctx := setupTestContext(t)
-		done := make(chan struct{})
+		workDone := make(chan struct{})
+
+		// A Runtime belongs to one goroutine, so the background goroutine only does
+		// blocking work. Every runtime call stays on the owning goroutine, which
+		// resolves the promise once the work is finished.
+		var pending *qjs.This
 
 		ctx.SetAsyncFunc("testAsyncFunc", func(this *qjs.This) {
-			// Simulate async work and resolve with a value
+			pending = this
+
 			go func() {
-				defer close(done)
+				defer close(workDone)
+
 				// Simulate some delay
 				time.Sleep(10 * time.Millisecond)
-				val := this.Context().NewString("async result")
-				this.Promise().Resolve(val)
 			}()
 		})
 
@@ -553,12 +558,16 @@ func TestAsyncFunctions(t *testing.T) {
 		promise := result.GetPropertyStr("promise")
 		assert.True(t, promise.IsPromise())
 
-		// Wait for the goroutine to complete before awaiting the promise
+		// Wait for the background work, still on the owning goroutine
 		select {
-		case <-done:
+		case <-workDone:
 		case <-time.After(1 * time.Second):
 			t.Fatal("Timeout waiting for async goroutine to complete")
 		}
+
+		resolved := ctx.NewString("async result")
+		pending.Promise().Resolve(resolved)
+		resolved.Free()
 
 		a := must(promise.Await())
 		assert.Equal(t, "async result", a.String())

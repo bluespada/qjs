@@ -27,6 +27,7 @@ var (
 	ErrNotArrayBuffer          = errors.New("input is not an ArrayBuffer")
 	ErrMissingBufferProperty   = errors.New("invalid TypedArray: missing buffer property")
 	ErrRuntimeClosed           = errors.New("runtime is closed")
+	ErrRuntimeAlreadyFreed     = errors.New("runtime already freed")
 	ErrNilModule               = errors.New("WASM module is nil")
 	ErrNilHandle               = errors.New("handle is nil")
 	ErrChanClosed              = errors.New("channel is closed")

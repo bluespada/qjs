@@ -58,10 +58,14 @@ type EvalOption struct {
 	bytecodeLen int
 	flags       uint64
 
-	// QuickJS value handles for memory management
-	fileValue     *Value
-	codeValue     *Value
-	byteCodeValue *Value
+	// Raw WebAssembly buffers, not JSValues: released with FreeHandle.
+	fileValue     *Handle
+	codeValue     *Handle
+	byteCodeValue *Handle
+
+	// optsHandle is the QJSEvalOptions struct that QJS_CreateEvalOption mallocs.
+	// It is a libc allocation, so it is released with FreeHandle.
+	optsHandle uint64
 }
 
 // EvalOptionFunc configures evaluation behavior using functional option pattern.
@@ -171,6 +175,17 @@ func FlagBacktraceBarrier() EvalOptionFunc {
 
 // Handle creates QuickJS evaluation option handle for WASM function calls.
 func (o *EvalOption) Handle() (handle uint64) {
+	// Release everything a previous call allocated, so a repeated call cannot
+	// strand the old argument buffers or options struct.
+	o.fileValue.Free()
+	o.codeValue.Free()
+	o.byteCodeValue.Free()
+
+	if o.optsHandle != 0 {
+		o.c.FreeHandle(o.optsHandle)
+		o.optsHandle = 0
+	}
+
 	codeHandle := uint64(0)
 	byteCodeHandle := uint64(0)
 	o.fileValue = o.c.NewStringHandle(o.file)
@@ -195,22 +210,22 @@ func (o *EvalOption) Handle() (handle uint64) {
 		o.flags,
 	)
 
-	return option.Raw()
+	o.optsHandle = option.Raw()
+
+	return o.optsHandle
 }
 
-// Free releases QuickJS value handles to prevent memory leaks.
-// Must be called after Handle() to clean up WASM memory.
+// Free releases everything Handle allocated: the three argument buffers and the
+// QJSEvalOptions struct itself. All of them are libc allocations, so they are
+// released with FreeHandle and never with JS_FreeValue.
 func (o *EvalOption) Free() {
-	if o.fileValue.Raw() != 0 {
-		o.c.Call("JS_FreeValue", o.c.Raw(), o.fileValue.Raw())
-	}
+	o.fileValue.Free()
+	o.codeValue.Free()
+	o.byteCodeValue.Free()
 
-	if o.codeValue != nil && o.codeValue.Raw() != 0 {
-		o.c.Call("JS_FreeValue", o.c.Raw(), o.codeValue.Raw())
-	}
-
-	if o.byteCodeValue != nil && o.byteCodeValue.Raw() != 0 {
-		o.c.Call("JS_FreeValue", o.c.Raw(), o.byteCodeValue.Raw())
+	if o.optsHandle != 0 {
+		o.c.FreeHandle(o.optsHandle)
+		o.optsHandle = 0
 	}
 }
 

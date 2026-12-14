@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -173,7 +173,9 @@ func TestRuntime(t *testing.T) {
 		rt := must(qjs.New())
 		rt.FreeQJSRuntime()
 
-		assert.Panics(t, func() {
+		// The panic must come from the Go guard, not from a WASM trap: double free
+		// of a JSRuntime is undefined behavior and the trap shape varies by quickjs-ng build.
+		assert.PanicsWithError(t, "failed to free QJS runtime: runtime already freed", func() {
 			rt.FreeQJSRuntime()
 		}, "FreeQJSRuntime should panic on double free")
 

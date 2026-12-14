@@ -1,5 +1,7 @@
 package qjs
 
+import "errors"
+
 func load(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
 	if file == "" {
 		return nil, ErrInvalidFileName
@@ -34,25 +36,45 @@ func eval(c *Context, file string, flags ...EvalOptionFunc) (*Value, error) {
 }
 
 func compile(c *Context, file string, flags ...EvalOptionFunc) (_ []byte, err error) {
+	if file == "" {
+		return nil, ErrInvalidFileName
+	}
+
 	option := createEvalOption(c, file, flags...)
 
 	evalOptions := option.Handle()
 	defer option.Free()
 
-	result := c.Call("QJS_Compile2", c.Raw(), evalOptions)
-	if result, err = normalizeJsValue(c, result); err != nil {
+	packed, err := normalizePackedResult(c, c.Call("QJS_Compile2", c.Raw(), evalOptions))
+	if err != nil {
 		return nil, err
 	}
 
-	defer result.Free()
-
-	bytecodeBytes := result.Bytes()
+	bytecodeBytes := packed.BytesOwned()
 
 	// Bytecode: Create independent copy to avoid memory corruption
 	bytes := make([]byte, len(bytecodeBytes))
 	copy(bytes, bytecodeBytes)
 
 	return bytes, nil
+}
+
+// normalizePackedResult handles helpers that return a packed pointer (uint64_t *)
+// instead of a JSValue, and hands back the raw handle so the type keeps it from
+// being used as a JSValue. Freeing such a pointer with JS_FreeValue corrupts the
+// heap; release it with Handle.Free or one of the *Owned readers.
+func normalizePackedResult(c *Context, value *Value) (*Handle, error) {
+	if c.HasException() {
+		value.handle.Free()
+
+		return nil, c.Exception()
+	}
+
+	if value.Raw() == 0 {
+		return nil, errors.New("packed helper returned no data")
+	}
+
+	return value.handle, nil
 }
 
 func normalizeJsValue(c *Context, value *Value) (*Value, error) {

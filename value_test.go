@@ -7,7 +7,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -838,4 +838,88 @@ func TestValuePromiseOperations(t *testing.T) {
 		assert.Error(t, promise.Resolve())
 		assert.Error(t, promise.Reject())
 	})
+}
+
+// TestPropertySettersDoNotConsumeCallerReference pins the ownership contract of the
+// property setters against QuickJS's consuming setter API.
+//
+// JS_SetProperty, JS_SetPropertyStr and JS_SetPropertyUint32 take ownership of the
+// value argument and free it on their error paths, so the Go setters must transfer a
+// reference of their own. When they transfer the caller's reference instead, the
+// caller's Free() releases a value the object still holds, and the allocator dies the
+// next time it hands that block out. The free paths live in quickjs-ng's
+// JS_SetPropertyInternal2; line numbers drift with the submodule pin, so they are
+// deliberately not cited here.
+func TestPropertySettersDoNotConsumeCallerReference(t *testing.T) {
+	// A single round trip survives because the freed block is not reused yet.
+	// Two is where the old behaviour traps.
+	const iterations = 8
+
+	cases := []struct {
+		name      string
+		roundTrip func(t *testing.T, ctx *qjs.Context)
+	}{
+		{
+			name: "SetPropertyStr",
+			roundTrip: func(t *testing.T, ctx *qjs.Context) {
+				obj := ctx.NewObject()
+				defer obj.Free()
+
+				val := ctx.NewString("value")
+				obj.SetPropertyStr("prop", val)
+				val.Free()
+
+				got := obj.GetPropertyStr("prop")
+				defer got.Free()
+
+				require.Equal(t, "value", got.String())
+			},
+		},
+		{
+			name: "SetProperty",
+			roundTrip: func(t *testing.T, ctx *qjs.Context) {
+				obj := ctx.NewObject()
+				defer obj.Free()
+
+				key := ctx.NewString("prop")
+				defer key.Free()
+
+				val := ctx.NewString("value")
+				obj.SetProperty(key, val)
+				val.Free()
+
+				got := obj.GetProperty(key)
+				defer got.Free()
+
+				require.Equal(t, "value", got.String())
+			},
+		},
+		{
+			name: "SetPropertyIndex",
+			roundTrip: func(t *testing.T, ctx *qjs.Context) {
+				arr := must(ctx.Eval("test.js", qjs.Code("[]")))
+				defer arr.Free()
+
+				val := ctx.NewString("value")
+				arr.SetPropertyIndex(0, val)
+				val.Free()
+
+				got := arr.GetPropertyIndex(0)
+				defer got.Free()
+
+				require.Equal(t, "value", got.String())
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt, ctx := setupTestContext(t)
+			defer rt.Close()
+
+			for i := 0; i < iterations; i++ {
+				tc.roundTrip(t, ctx)
+			}
+		})
+	}
 }

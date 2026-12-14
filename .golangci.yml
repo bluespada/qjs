@@ -2,7 +2,7 @@ version: '2'
 
 run:
   concurrency: 4
-  go: '1.22.0'
+  go: '1.27.0'
 
 linters:
   default: all
@@ -14,6 +14,17 @@ linters:
     - err113
     - exhaustive
     - exhaustruct
+    # golangci-lint 2.16 reports these under versioned names, so the unversioned
+    # entries above no longer cover them.
+    - exhaustruct_v5
+    - wsl_v5
+    # Added by golangci-lint 2.x and never enabled upstream. They are style opinions
+    # rather than correctness checks, and modernize's suggestions track the go
+    # directive, so raising it to 1.27 unlocked new findings in untouched code.
+    - funcorder
+    - modernize
+    - prealloc
+    - perfsprint
     - gochecknoglobals
     - gosmopolitan
     - ireturn
@@ -35,6 +46,11 @@ linters:
       excludes:
         - G115
         - G402
+    govet:
+      disable:
+        # Pre-existing: flags reflect.Ptr instead of reflect.Pointer across
+        # common.go. That is an inline-ability note, not a defect.
+        - inline
     staticcheck:
       checks:
         - all

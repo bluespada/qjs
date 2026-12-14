@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -168,7 +168,7 @@ func TestHandle_Bytes(t *testing.T) {
 			runtime.Context().Raw(),
 			value.Raw(),
 		)
-		bytes := json.Handle().Bytes()
+		bytes := json.Handle().BytesOwned()
 
 		assert.NotEmpty(t, bytes)
 		assert.JSONEq(t, `{"hello":"hello world"}`, string(bytes))

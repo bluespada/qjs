@@ -271,7 +271,7 @@ bool QJS_IsException(JSValue val)
 
 bool QJS_IsError(JSContext *ctx, JSValue val)
 {
-    return JS_IsError(ctx, val);
+    return JS_IsError(val);
 }
 
 bool QJS_IsUninitialized(JSValue val)
@@ -361,15 +361,21 @@ uint64_t *QJS_ToCString(JSContext *ctx, JSValueConst val)
     }
 
     size_t len = strlen(str);
+    char *copy = malloc(len + 1);
     uint64_t *result = malloc(sizeof(uint64_t));
-    if (!result)
+    if (!copy || !result)
     {
+        free(copy);
+        free(result);
         JS_FreeCString(ctx, str);
         return NULL; // Allocation failure
     }
 
-    // Store the address of the string in the high 32 bits and the length in the low 32 bits
-    *result = ((uint64_t)(uintptr_t)str << 32) | (uint32_t)len;
+    // Copy into libc memory so payload ownership is unambiguous: the Go side reads
+    // and frees it with free(), while QuickJS keeps and releases its own string.
+    memcpy(copy, str, len + 1);
+    *result = ((uint64_t)(uintptr_t)copy << 32) | (uint32_t)len;
+    JS_FreeCString(ctx, str);
     return result;
 }
 
@@ -505,14 +511,19 @@ uint64_t *QJS_AtomToCString(JSContext *ctx, JSAtom atom)
     }
 
     size_t len = strlen(str);
+    char *copy = malloc(len + 1);
     uint64_t *result = malloc(sizeof(uint64_t));
-    if (!result)
+    if (!copy || !result)
     {
+        free(copy);
+        free(result);
         JS_FreeCString(ctx, str);
         return NULL; // Allocation failure
     }
-    // Store the address of the string in the high 32 bits and the length in the low 32 bits
-    *result = ((uint64_t)(uintptr_t)str << 32) | (uint32_t)len;
+
+    memcpy(copy, str, len + 1);
+    *result = ((uint64_t)(uintptr_t)copy << 32) | (uint32_t)len;
+    JS_FreeCString(ctx, str);
     return result;
 }
 
@@ -592,19 +603,29 @@ uint64_t *QJS_JSONStringify(JSContext *ctx, JSValue v)
     }
 
     size_t len = strlen(ptr);
+    char *copy = malloc(len + 1);
     uint64_t *result = malloc(sizeof(uint64_t));
-    if (!result)
+    if (!copy || !result)
     {
+        free(copy);
+        free(result);
         JS_FreeValue(ctx, ref);
         JS_FreeCString(ctx, ptr);
         return NULL; // Allocation failure
     }
 
-    // Store the address of the string in the high 32 bits and the length in the low 32 bits
-    *result = ((uint64_t)(uintptr_t)ptr << 32) | (uint32_t)len;
+    // The payload must outlive this call: returning the QuickJS string and freeing
+    // it here is the use-after-free this helper used to have.
+    memcpy(copy, ptr, len + 1);
+    *result = ((uint64_t)(uintptr_t)copy << 32) | (uint32_t)len;
     JS_FreeValue(ctx, ref);
     JS_FreeCString(ctx, ptr);
     return result;
+}
+
+void QJS_FreePropertyEnum(JSContext *ctx, uint64_t addr)
+{
+    js_free(ctx, (void *)(uintptr_t)addr);
 }
 
 int QJS_SetPropertyUint32(JSContext *ctx, JSValue this_obj, uint64_t idx, JSValue val)

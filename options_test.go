@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -272,4 +272,34 @@ func TestInternalOptions(t *testing.T) {
 		qjs.Code("42"),
 		qjs.FlagUnused())
 	assert.NoError(t, err)
+}
+
+// TestEvalOptionDoesNotLeakWasmMemory pins that a repeated Eval releases the
+// QJSEvalOptions struct that QJS_CreateEvalOption mallocs. That struct is 32 bytes,
+// so leaving it unreleased forces a 64KiB linear-memory page growth within a few
+// thousand calls, which is what this asserts against.
+func TestEvalOptionDoesNotLeakWasmMemory(t *testing.T) {
+	rt, ctx := setupTestContext(t)
+	defer rt.Close()
+
+	// Warm up first, so one-time allocations are not mistaken for a per-call leak.
+	for i := 0; i < 200; i++ {
+		_, err := ctx.Eval("warmup.js", qjs.Code("1"))
+		require.NoError(t, err)
+	}
+
+	before := rt.Mem().Size()
+
+	const iterations = 4000
+	for i := 0; i < iterations; i++ {
+		_, err := ctx.Eval("leak.js", qjs.Code("1"))
+		require.NoError(t, err)
+	}
+
+	// One page of slack keeps this from turning red on an unrelated bump, while a
+	// real per-eval leak of the 32-byte options struct adds two pages over this run.
+	const pageSize = 64 * 1024
+	growth := int64(rt.Mem().Size()) - int64(before)
+	assert.LessOrEqual(t, growth, int64(pageSize),
+		"%d evals may not add more than one wasm page", iterations)
 }

@@ -196,28 +196,76 @@ func (h *Handle) String() string {
 	return h.runtime.mem.StringFromPackedPtr(h.raw)
 }
 
-// Bytes converts the handle value to []byte by reading from QuickJS memory.
-// Returns empty slice for zero handles or if the handle is freed.
-// The returned bytes are a copy and safe to modify.
-func (h *Handle) Bytes() []byte {
+// StringOwned reads the packed string and releases both the payload and the handle.
+// Use only for payloads the C side copied into libc memory, which today is
+// QJS_ToCString, QJS_AtomToCString, and QJS_JSONStringify. The handle is consumed by
+// the call, so a later Free is a no-op rather than a second release of the payload.
+func (h *Handle) StringOwned() string {
+	str := h.String()
+
 	if h == nil || h.IsFreed() || h.raw == 0 {
+		h.Free()
+
+		return str
+	}
+
+	addr, _ := h.runtime.mem.UnpackPtr(h.raw)
+	if addr != 0 {
+		h.runtime.FreeHandle(uint64(addr))
+	}
+
+	h.Free()
+
+	return str
+}
+
+// Bytes reads the packed payload as a byte slice without releasing it.
+// Returns nil for zero or freed handles. The returned bytes are a copy.
+// Use this for payloads owned elsewhere, such as JS_GetArrayBuffer's backing store.
+func (h *Handle) Bytes() []byte {
+	_, size, data := h.packed()
+	if data == nil {
 		return nil
 	}
 
-	addr, size := h.runtime.mem.UnpackPtr(h.raw)
-	if addr == 0 || size == 0 {
-		return nil
-	}
-
-	// Ensure we free the address after reading
-	defer h.runtime.FreeHandle(uint64(addr))
-
-	// Read from WebAssembly memory
-	data := h.runtime.mem.MustRead(addr, uint64(size))
-
-	// Create a copy to ensure the returned slice is safe to use
 	result := make([]byte, size)
 	copy(result, data)
 
 	return result
+}
+
+// BytesOwned reads the packed payload and releases both the payload and the handle.
+// Use only for payloads the C side copied into libc memory, which today is QJS_Compile2.
+// The handle is consumed by the call, so a later Free is a no-op rather than a
+// second release of the same payload.
+func (h *Handle) BytesOwned() []byte {
+	addr, size, data := h.packed()
+	if data == nil {
+		h.Free()
+
+		return nil
+	}
+
+	result := make([]byte, size)
+	copy(result, data)
+
+	h.runtime.FreeHandle(uint64(addr))
+	h.Free()
+
+	return result
+}
+
+// packed returns the unpacked address, payload size, and a view of the payload.
+// A nil view means the handle is unusable.
+func (h *Handle) packed() (uint32, uint32, []byte) {
+	if h == nil || h.IsFreed() || h.raw == 0 {
+		return 0, 0, nil
+	}
+
+	addr, size := h.runtime.mem.UnpackPtr(h.raw)
+	if addr == 0 || size == 0 {
+		return 0, 0, nil
+	}
+
+	return addr, size, h.runtime.mem.MustRead(addr, uint64(size))
 }

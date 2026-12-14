@@ -4,7 +4,7 @@ import (
 	"path"
 	"testing"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 	"github.com/stretchr/testify/assert"
 )
 

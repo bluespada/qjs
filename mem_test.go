@@ -5,7 +5,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/fastschema/qjs"
+	"github.com/bluespada/qjs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -571,8 +571,11 @@ func TestMem_Strings(t *testing.T) {
 	}
 
 	t.Run("missing_null_terminator_error", func(t *testing.T) {
-		ptr := util.allocatePtr(5)
-		runtime.Mem().MustWrite(ptr, []byte{65, 66, 67, 68, 69})
+		// ReadString inspects maxlen+1 bytes to locate the terminator, so the byte
+		// past the reported length has to be non-zero as well; writing only 5 bytes
+		// made the outcome depend on whatever the allocator had left in byte 6.
+		ptr := util.allocatePtr(6)
+		runtime.Mem().MustWrite(ptr, []byte{65, 66, 67, 68, 69, 70})
 		_, err := runtime.Mem().ReadString(ptr, 5)
 		assert.ErrorIs(t, err, qjs.ErrNoNullTerminator)
 	})

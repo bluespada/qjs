@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -17,13 +18,27 @@ import (
 var wasmBytes []byte
 
 var (
-	compiledQJSModule   wazero.CompiledModule
+	// cachePrimed records that cachedRuntimeConfig points at a warmed compilation
+	// cache. The compiled module itself is deliberately not retained: wazero >= 1.12
+	// binds function type IDs to the compiling runtime's store, so a module cached
+	// here could not be instantiated elsewhere anyway.
+	cachePrimed         bool
 	cachedRuntimeConfig wazero.RuntimeConfig
 	cachedBytesHash     uint64
 	compilationMutex    sync.Mutex
 )
 
 // Runtime wraps a QuickJS WebAssembly runtime with memory management.
+//
+// A Runtime is not safe for concurrent use. It and its Context, Value, Atom, and
+// Handle values must be driven from a single goroutine. Background work on another
+// goroutine is fine, but bring the result back and make every runtime call,
+// including promise resolution, on the owning goroutine.
+//
+// This is a hard constraint rather than a missing lock: wazero's api.Function.Call
+// is documented as not goroutine safe, and host callbacks invoked from inside wasm
+// re-enter Go on the same goroutine, so a plain mutex would deadlock on the first
+// synchronous SetFunc call.
 type Runtime struct {
 	wrt      wazero.Runtime
 	module   api.Module
@@ -34,6 +49,7 @@ type Runtime struct {
 	handle   *Handle
 	context  *Context
 	registry *ProxyRegistry
+	freed    atomic.Bool
 }
 
 func createGlobalCompiledModule(
@@ -58,7 +74,7 @@ func createGlobalCompiledModule(
 	currentHash := hashBytes(qjsBytes)
 
 	// Check if we need to compile or recompile
-	if compiledQJSModule == nil || cachedBytesHash != currentHash || disableBuildCache {
+	if !cachePrimed || cachedBytesHash != currentHash || disableBuildCache {
 		var cache wazero.CompilationCache
 		if cacheDir == "" {
 			cache = wazero.NewCompilationCache()
@@ -71,11 +87,16 @@ func createGlobalCompiledModule(
 			WithCompilationCache(cache).
 			WithCloseOnContextDone(closeOnContextDone)
 		wrt := wazero.NewRuntimeWithConfig(ctx, cachedRuntimeConfig)
+		// The throwaway runtime only warms the shared compilation cache, so close it
+		// rather than leaking a runtime per recompile.
+		defer func() { _ = wrt.Close(ctx) }()
 
-		if compiledQJSModule, err = wrt.CompileModule(ctx, qjsBytes); err != nil {
+		// Prime the shared cache; the module handle is not kept.
+		if _, err = wrt.CompileModule(ctx, qjsBytes); err != nil {
 			return fmt.Errorf("failed to compile qjs module: %w", err)
 		}
 
+		cachePrimed = true
 		cachedBytesHash = currentHash
 	}
 
@@ -120,6 +141,20 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		cachedRuntimeConfig,
 	)
 
+	// wazero >= v1.12 resolves import signatures by per-store FunctionTypeID, so a
+	// CompiledModule produced on another runtime carries foreign type IDs and fails
+	// instantiation with a signature mismatch. Compile on this runtime instead; the
+	// shared CompilationCache above keeps it a cache hit.
+	moduleBytes := wasmBytes
+	if len(option.QuickJSWasmBytes) > 0 {
+		moduleBytes = option.QuickJSWasmBytes
+	}
+
+	instanceModule, err := runtime.wrt.CompileModule(option.Context, moduleBytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to compile qjs module for runtime: %w", err)
+	}
+
 	if _, err := wsp1.Instantiate(option.Context, runtime.wrt); err != nil {
 		return nil, fmt.Errorf("failed to instantiate WASI: %w", err)
 	}
@@ -137,7 +172,7 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		WithDirMount(runtime.option.CWD, "/")
 	if runtime.module, err = runtime.wrt.InstantiateModule(
 		option.Context,
-		compiledQJSModule,
+		instanceModule,
 		wazero.NewModuleConfig().
 			WithStartFunctions(option.StartFunctionName).
 			WithSysWalltime().
@@ -160,7 +195,19 @@ func (r *Runtime) Raw() uint64 {
 }
 
 // FreeQJSRuntime frees the QJS runtime.
+// Freeing twice is undefined behavior in QuickJS, so a repeated call panics with
+// ErrRuntimeAlreadyFreed instead of reaching the WASM side.
 func (r *Runtime) FreeQJSRuntime() {
+	if r == nil {
+		return
+	}
+
+	if r.freed.Load() {
+		panic(fmt.Errorf("failed to free QJS runtime: %w", ErrRuntimeAlreadyFreed))
+	}
+
+	r.freed.Store(true)
+
 	defer func() {
 		err := AnyToError(recover())
 		if err != nil {
@@ -187,15 +234,16 @@ func (r *Runtime) Close() {
 		return
 	}
 
-	// Free QJS runtime handle
-	if r.handle != nil {
+	// Free the runtime unless it was already released through FreeQJSRuntime.
+	if r.handle != nil && !r.freed.Load() {
 		r.FreeQJSRuntime()
-		r.handle = nil
 	}
+
+	r.handle = nil
 
 	// Close WASM module
 	if r.module != nil {
-		r.module.Close(r.context)
+		_ = r.module.Close(r.context)
 		r.module = nil
 	}
 
@@ -238,11 +286,6 @@ func (r *Runtime) Context() *Context {
 // Call invokes a WebAssembly function by name with the given arguments.
 func (r *Runtime) Call(name string, args ...uint64) *Handle {
 	return NewHandle(r, r.call(name, args...))
-}
-
-// CallUnPack calls a WebAssembly function and unpacks the returned pointer.
-func (r *Runtime) CallUnPack(name string, args ...uint64) (uint32, uint32) {
-	return r.mem.UnpackPtr(r.Call(name, args...).raw)
 }
 
 // Malloc allocates memory in the WebAssembly linear memory and return a pointer to it.

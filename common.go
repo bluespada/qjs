@@ -896,10 +896,10 @@ func ChannelToJSObjectValue(
 			"capacity": rval.Cap,
 		}
 
-		obj.SetPropertyStr("type", c.NewString("channel"))
-		obj.SetPropertyStr("elementType", c.NewString(GetGoTypeName(rtype.Elem())))
-		obj.SetPropertyStr("canSend", c.NewBool(canSend))
-		obj.SetPropertyStr("canReceive", c.NewBool(canRecv))
+		obj.setPropertyStrConsume("type", c.NewString("channel"))
+		obj.setPropertyStrConsume("elementType", c.NewString(GetGoTypeName(rtype.Elem())))
+		obj.setPropertyStrConsume("canSend", c.NewBool(canSend))
+		obj.setPropertyStrConsume("canReceive", c.NewBool(canRecv))
 
 		if canSend {
 			objMethods["send"] = CreateChannelSendFunc(rval)
@@ -912,7 +912,7 @@ func ChannelToJSObjectValue(
 		for name, method := range objMethods {
 			// Skip error check since we know the function signatures are correct
 			jsMethod, _ := FuncToJS(c, method)
-			obj.SetPropertyStr(name, jsMethod)
+			obj.setPropertyStrConsume(name, jsMethod)
 		}
 
 		return nil
