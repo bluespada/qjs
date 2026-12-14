@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -733,6 +734,46 @@ func TestSharedRuntimeRecoversFromInstantiationError(t *testing.T) {
 	assert.Equal(t, int32(42), v.Int32())
 }
 
+// TestCloseOnContextDoneRuntimesStayIsolated pins that runtimes configured for
+// context cancellation share storage safely and that canceling one closes only
+// its own module.
+func TestCloseOnContextDoneRuntimesStayIsolated(t *testing.T) {
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	rt1, err := qjs.New(qjs.Option{Context: ctx1, CloseOnContextDone: true})
+	require.NoError(t, err)
+
+	rt2, err := qjs.New(qjs.Option{CloseOnContextDone: true})
+	require.NoError(t, err)
+	defer rt2.Close()
+
+	rt1.Context().SetFunc("instanceValue", func(this *qjs.This) (*qjs.Value, error) {
+		return this.Context().NewInt32(11), nil
+	})
+	rt2.Context().SetFunc("instanceValue", func(this *qjs.This) (*qjs.Value, error) {
+		return this.Context().NewInt32(22), nil
+	})
+
+	v1, err := rt1.Context().Eval("test.js", qjs.Code("instanceValue()"))
+	require.NoError(t, err)
+	v1.Free()
+	v2, err := rt2.Context().Eval("test.js", qjs.Code("instanceValue()"))
+	require.NoError(t, err)
+	defer v2.Free()
+	assert.Equal(t, int32(22), v2.Int32())
+
+	cancel1()
+	_, err = rt1.Context().Eval("test.js", qjs.Code("1 + 1"))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	v3, err := rt2.Context().Eval("test.js", qjs.Code("instanceValue()"))
+	require.NoError(t, err)
+	defer v3.Free()
+	assert.Equal(t, int32(22), v3.Int32())
+
+	assert.NotPanics(t, func() { rt1.Close() })
+}
+
 // TestEvalReturnsErrorWhenContextCanceledDuringEvaluation pins that closing the
 // module from context cancellation surfaces as an Eval error and cleanup does
 // not panic over it.
@@ -821,6 +862,30 @@ func TestEvalReturnsDeadlineExceededWhenContextExpires(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.NotPanics(t, func() { rt.Close() })
+}
+
+// TestSharedRuntimeCacheDirIsUsed pins that a shared runtime honors CacheDir
+// and reports an unusable cache directory as an error.
+func TestSharedRuntimeCacheDirIsUsed(t *testing.T) {
+	cacheDir := t.TempDir()
+	rt, err := qjs.New(qjs.Option{CacheDir: cacheDir})
+	require.NoError(t, err)
+	defer rt.Close()
+
+	v, err := rt.Context().Eval("test.js", qjs.Code("21 * 2"))
+	require.NoError(t, err)
+	defer v.Free()
+	assert.Equal(t, int32(42), v.Int32())
+
+	entries, err := os.ReadDir(cacheDir)
+	require.NoError(t, err)
+	assert.NotEmpty(t, entries)
+
+	blocker := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	_, err = qjs.New(qjs.Option{CacheDir: blocker})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to create compilation cache")
 }
 
 // TestFreeAfterCanceledModuleDoesNotPanic pins that value and handle cleanup
