@@ -75,6 +75,7 @@ type Runtime struct {
 	registry   *ProxyRegistry
 	freed      atomic.Bool
 	sharedName string
+	funcs      map[string][]api.Function
 }
 
 func compilationContext(ctx context.Context) context.Context {
@@ -493,6 +494,7 @@ func (r *Runtime) Close() {
 	r.malloc = nil
 	r.free = nil
 	r.mem = nil
+	r.funcs = nil
 }
 
 // Load executes a JavaScript file in the runtime's context.
@@ -577,6 +579,7 @@ func (r *Runtime) NewStringHandle(v string) *Handle {
 
 // initializeRuntime sets up the runtime components after module instantiation.
 func (r *Runtime) initializeRuntime() {
+	r.funcs = make(map[string][]api.Function)
 	r.malloc = r.module.ExportedFunction("malloc")
 	r.free = r.module.ExportedFunction("free")
 	r.mem = &Mem{mem: r.module.Memory()}
@@ -593,7 +596,7 @@ func (r *Runtime) initializeRuntime() {
 }
 
 func (r *Runtime) call(name string, args ...uint64) uint64 {
-	fn := r.module.ExportedFunction(name)
+	fn := r.acquireFunc(name)
 	if fn == nil {
 		panic(fmt.Errorf("WASM function %s not found", name))
 	}
@@ -604,11 +607,29 @@ func (r *Runtime) call(name string, args ...uint64) uint64 {
 		panic(fmt.Errorf("failed to call %s: %w\nstack: %s", name, err, stack))
 	}
 
+	r.releaseFunc(name, fn)
+
 	if len(results) == 0 {
 		return 0
 	}
 
 	return results[0]
+}
+
+func (r *Runtime) acquireFunc(name string) api.Function {
+	list := r.funcs[name]
+	if len(list) == 0 {
+		return r.module.ExportedFunction(name)
+	}
+
+	fn := list[len(list)-1]
+	r.funcs[name] = list[:len(list)-1]
+
+	return fn
+}
+
+func (r *Runtime) releaseFunc(name string, fn api.Function) {
+	r.funcs[name] = append(r.funcs[name], fn)
 }
 
 // Pool manages a collection of reusable QuickJS runtimes.

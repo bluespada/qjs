@@ -734,6 +734,38 @@ func TestSharedRuntimeRecoversFromInstantiationError(t *testing.T) {
 	assert.Equal(t, int32(42), v.Int32())
 }
 
+func TestRuntimeCallReusesExportedFunction(t *testing.T) {
+	rt, err := qjs.New()
+	require.NoError(t, err)
+	defer rt.Close()
+
+	_ = rt.Call("JS_NewNull")
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = rt.Call("JS_NewNull")
+	})
+
+	assert.LessOrEqual(t, allocs, 2.0)
+}
+
+// TestRuntimeCallbackCanReenterEval pins that a Go function called from JS can
+// call Eval again on the same runtime without corrupting the wasm call stack.
+func TestRuntimeCallbackCanReenterEval(t *testing.T) {
+	rt, err := qjs.New()
+	require.NoError(t, err)
+	defer rt.Close()
+
+	ctx := rt.Context()
+	ctx.SetFunc("nestedEval", func(this *qjs.This) (*qjs.Value, error) {
+		return this.Context().Eval("inner.js", qjs.Code("40 + 2"))
+	})
+
+	v, err := ctx.Eval("outer.js", qjs.Code("nestedEval()"))
+	require.NoError(t, err)
+	defer v.Free()
+	assert.Equal(t, int32(42), v.Int32())
+}
+
 // TestCloseOnContextDoneRuntimesStayIsolated pins that runtimes configured for
 // context cancellation share storage safely and that canceling one closes only
 // its own module.
