@@ -343,6 +343,10 @@ func (r *Runtime) Raw() uint64 {
 	return r.handle.raw
 }
 
+func (r *Runtime) moduleClosed() bool {
+	return r == nil || r.module == nil || r.module.IsClosed()
+}
+
 // FreeQJSRuntime frees the QJS runtime.
 // Freeing twice is undefined behavior in QuickJS, so a repeated call panics with
 // ErrRuntimeAlreadyFreed instead of reaching the WASM side.
@@ -356,6 +360,10 @@ func (r *Runtime) FreeQJSRuntime() {
 	}
 
 	r.freed.Store(true)
+
+	if r.moduleClosed() {
+		return
+	}
 
 	defer func() {
 		err := AnyToError(recover())
@@ -411,10 +419,6 @@ func (r *Runtime) Close() {
 		r.registry = nil
 	}
 
-func (r *Runtime) moduleClosed() bool {
-	return r == nil || r.module == nil || r.module.IsClosed()
-}
-
 	// Clear function references
 	r.malloc = nil
 	r.free = nil
@@ -429,10 +433,6 @@ func (r *Runtime) Load(file string, flags ...EvalOptionFunc) (*Value, error) {
 // Eval executes JavaScript code in the runtime's context.
 func (r *Runtime) Eval(file string, flags ...EvalOptionFunc) (*Value, error) {
 	return r.context.Eval(file, flags...)
-	if r.moduleClosed() {
-		return
-	}
-
 }
 
 // Compile compiles JavaScript code to bytecode without executing it.
@@ -462,6 +462,10 @@ func (r *Runtime) Malloc(size uint64) uint64 {
 
 // FreeHandle releases memory allocated in WebAssembly linear memory.
 func (r *Runtime) FreeHandle(ptr uint64) {
+	if r.moduleClosed() {
+		return
+	}
+
 	if _, err := r.free.Call(r.context, ptr); err != nil {
 		panic(fmt.Errorf("failed to free memory: %w", err))
 	}
@@ -469,6 +473,10 @@ func (r *Runtime) FreeHandle(ptr uint64) {
 
 // FreeJsValue frees a JavaScript value in the QuickJS runtime.
 func (r *Runtime) FreeJsValue(val uint64) {
+	if r.moduleClosed() {
+		return
+	}
+
 	r.Call("QJS_FreeValue", r.context.Raw(), val)
 }
 
@@ -534,10 +542,6 @@ func (r *Runtime) call(name string, args ...uint64) uint64 {
 }
 
 // Pool manages a collection of reusable QuickJS runtimes.
-	if r.moduleClosed() {
-		return
-	}
-
 type Pool struct {
 	pools      chan *Runtime
 	size       int
@@ -545,10 +549,6 @@ type Pool struct {
 	setupFuncs []func(*Runtime) error
 	mu         sync.Mutex
 }
-	if r.moduleClosed() {
-		return
-	}
-
 
 // NewPool creates a new runtime pool with the specified size and configuration.
 func NewPool(size int, option Option, setupFuncs ...func(*Runtime) error) *Pool {
