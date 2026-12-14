@@ -5,12 +5,14 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	stdruntime "runtime"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
+	"github.com/tetratelabs/wazero/experimental"
 	wsp1 "github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
 
@@ -18,14 +20,22 @@ import (
 var wasmBytes []byte
 
 var (
-	// cachePrimed records that cachedRuntimeConfig points at a warmed compilation
-	// cache. The compiled module itself is deliberately not retained: wazero >= 1.12
-	// binds function type IDs to the compiling runtime's store, so a module cached
-	// here could not be instantiated elsewhere anyway.
-	cachePrimed         bool
-	cachedRuntimeConfig wazero.RuntimeConfig
-	cachedBytesHash     uint64
-	compilationMutex    sync.Mutex
+	// Dedicated runtimes use a shared compilation cache. wazero 1.12 ties function
+	// type IDs to the compiling store, so each runtime compiles the module itself.
+	cachePrimed              bool
+	cachedRuntimeConfig      wazero.RuntimeConfig
+	cachedBytesHash          uint64
+	cachedCloseOnContextDone bool
+	cachedCacheDir           string
+	compilationMutex         sync.Mutex
+)
+
+var (
+	sharedRuntimeMutex sync.Mutex
+	sharedRuntime      wazero.Runtime
+	sharedCompiled     wazero.CompiledModule
+	sharedProxies      sync.Map // module name -> JsFunctionProxy
+	sharedModuleSeq    atomic.Uint64
 )
 
 // Runtime wraps a QuickJS WebAssembly runtime with memory management.
@@ -40,16 +50,29 @@ var (
 // re-enter Go on the same goroutine, so a plain mutex would deadlock on the first
 // synchronous SetFunc call.
 type Runtime struct {
-	wrt      wazero.Runtime
-	module   api.Module
-	malloc   api.Function
-	free     api.Function
-	mem      *Mem
-	option   Option
-	handle   *Handle
-	context  *Context
-	registry *ProxyRegistry
-	freed    atomic.Bool
+	wrt        wazero.Runtime
+	module     api.Module
+	malloc     api.Function
+	free       api.Function
+	mem        *Mem
+	option     Option
+	handle     *Handle
+	context    *Context
+	registry   *ProxyRegistry
+	freed      atomic.Bool
+	sharedName string
+}
+
+func compilationContext(ctx context.Context) context.Context {
+	return experimental.WithCompilationWorkers(ctx, stdruntime.GOMAXPROCS(0))
+}
+
+func canUseSharedRuntime(option Option, customProxy bool) bool {
+	return !customProxy &&
+		!option.CloseOnContextDone &&
+		!option.DisableBuildCache &&
+		option.CacheDir == "" &&
+		len(option.QuickJSWasmBytes) == 0
 }
 
 func createGlobalCompiledModule(
@@ -58,8 +81,7 @@ func createGlobalCompiledModule(
 	disableBuildCache bool,
 	cacheDir string,
 	quickjsWasmBytes ...[]byte,
-) (err error) {
-	// Protect global compilation state with mutex
+) (wazero.RuntimeConfig, error) {
 	compilationMutex.Lock()
 	defer compilationMutex.Unlock()
 
@@ -70,37 +92,159 @@ func createGlobalCompiledModule(
 		qjsBytes = wasmBytes
 	}
 
-	// Calculate hash of the bytes to check if we need to recompile
 	currentHash := hashBytes(qjsBytes)
 
-	// Check if we need to compile or recompile
-	if !cachePrimed || cachedBytesHash != currentHash || disableBuildCache {
+	if !cachePrimed || cachedBytesHash != currentHash ||
+		cachedCloseOnContextDone != closeOnContextDone ||
+		cachedCacheDir != cacheDir ||
+		disableBuildCache {
 		var cache wazero.CompilationCache
+		var err error
 		if cacheDir == "" {
 			cache = wazero.NewCompilationCache()
 		} else if cache, err = wazero.NewCompilationCacheWithDir(cacheDir); err != nil {
-			return fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
+			return nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
 		}
 
-		cachedRuntimeConfig = wazero.
+		runtimeConfig := wazero.
 			NewRuntimeConfig().
 			WithCompilationCache(cache).
 			WithCloseOnContextDone(closeOnContextDone)
-		wrt := wazero.NewRuntimeWithConfig(ctx, cachedRuntimeConfig)
-		// The throwaway runtime only warms the shared compilation cache, so close it
-		// rather than leaking a runtime per recompile.
+		wrt := wazero.NewRuntimeWithConfig(ctx, runtimeConfig)
+		// The throwaway runtime only primes the shared compilation cache.
 		defer func() { _ = wrt.Close(ctx) }()
 
-		// Prime the shared cache; the module handle is not kept.
-		if _, err = wrt.CompileModule(ctx, qjsBytes); err != nil {
-			return fmt.Errorf("failed to compile qjs module: %w", err)
+		if _, err = wrt.CompileModule(compilationContext(ctx), qjsBytes); err != nil {
+			return nil, fmt.Errorf("failed to compile qjs module: %w", err)
 		}
 
+		cachedRuntimeConfig = runtimeConfig
 		cachePrimed = true
 		cachedBytesHash = currentHash
+		cachedCloseOnContextDone = closeOnContextDone
+		cachedCacheDir = cacheDir
 	}
 
-	return nil
+	return cachedRuntimeConfig, nil
+}
+
+func ensureSharedRuntime(ctx context.Context) (wazero.Runtime, wazero.CompiledModule, error) {
+	sharedRuntimeMutex.Lock()
+	defer sharedRuntimeMutex.Unlock()
+
+	if sharedCompiled != nil {
+		return sharedRuntime, sharedCompiled, nil
+	}
+
+	wrt := wazero.NewRuntimeWithConfig(context.Background(), wazero.NewRuntimeConfig())
+
+	compiled, err := wrt.CompileModule(compilationContext(ctx), wasmBytes)
+	if err != nil {
+		_ = wrt.Close(context.Background())
+
+		return nil, nil, fmt.Errorf("failed to create global compiled module: failed to compile qjs module: %w", err)
+	}
+
+	if _, err := wsp1.Instantiate(ctx, wrt); err != nil {
+		_ = wrt.Close(context.Background())
+
+		return nil, nil, fmt.Errorf("failed to instantiate WASI: %w", err)
+	}
+
+	if _, err := wrt.NewHostModuleBuilder("env").
+		NewFunctionBuilder().
+		WithFunc(sharedFuncProxy).
+		Export("jsFunctionProxy").
+		Instantiate(ctx); err != nil {
+		_ = wrt.Close(context.Background())
+
+		return nil, nil, fmt.Errorf("failed to setup host module: %w", err)
+	}
+
+	sharedRuntime = wrt
+	sharedCompiled = compiled
+
+	return wrt, compiled, nil
+}
+
+func sharedFuncProxy(
+	ctx context.Context,
+	module api.Module,
+	jsCtx uint32,
+	thisVal uint64,
+	argc uint32,
+	argv uint32,
+) uint64 {
+	loaded, ok := sharedProxies.Load(module.Name())
+	if !ok {
+		panic(fmt.Errorf("qjs: proxy called for unregistered module %q", module.Name()))
+	}
+
+	proxy, ok := loaded.(JsFunctionProxy)
+	if !ok {
+		panic(fmt.Errorf("qjs: proxy for module %q has type %T", module.Name(), loaded))
+	}
+
+	return proxy(ctx, module, jsCtx, thisVal, argc, argv)
+}
+
+func newSharedRuntimeInstance(option Option, proxyRegistry *ProxyRegistry) (*Runtime, error) {
+	wrt, compiled, err := ensureSharedRuntime(option.Context)
+	if err != nil {
+		return nil, err
+	}
+
+	proxy, ok := option.ProxyFunction.(JsFunctionProxy)
+	if !ok {
+		return nil, fmt.Errorf("invalid proxy function type %T", option.ProxyFunction)
+	}
+
+	moduleName := fmt.Sprintf("qjs-%d", sharedModuleSeq.Add(1))
+	sharedProxies.Store(moduleName, proxy)
+
+	fsConfig := wazero.
+		NewFSConfig().
+		WithDirMount(option.CWD, "/")
+
+	module, err := wrt.InstantiateModule(
+		option.Context,
+		compiled,
+		wazero.NewModuleConfig().
+			WithName(moduleName).
+			WithStartFunctions(option.StartFunctionName).
+			WithSysWalltime().
+			WithSysNanotime().
+			WithSysNanosleep().
+			WithFSConfig(fsConfig).
+			WithStdout(option.Stdout).
+			WithStderr(option.Stderr),
+	)
+	if err != nil {
+		sharedProxies.Delete(moduleName)
+
+		return nil, fmt.Errorf("failed to instantiate module: %w", err)
+	}
+
+	runtime := &Runtime{
+		wrt:        wrt,
+		module:     module,
+		option:     option,
+		context:    &Context{Context: option.Context},
+		registry:   proxyRegistry,
+		sharedName: moduleName,
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			sharedProxies.Delete(moduleName)
+			_ = module.Close(option.Context)
+			panic(r)
+		}
+	}()
+
+	runtime.initializeRuntime()
+
+	return runtime, nil
 }
 
 // New creates a QuickJS runtime with optional configuration.
@@ -114,19 +258,25 @@ func New(options ...Option) (runtime *Runtime, err error) {
 	}()
 
 	proxyRegistry := NewProxyRegistry()
+	customProxy := len(options) > 0 && options[0].ProxyFunction != nil
 
 	option, err := getRuntimeOption(proxyRegistry, options...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get runtime options: %w", err)
 	}
 
-	if err := createGlobalCompiledModule(
+	if canUseSharedRuntime(option, customProxy) {
+		return newSharedRuntimeInstance(option, proxyRegistry)
+	}
+
+	runtimeConfig, err := createGlobalCompiledModule(
 		option.Context,
 		option.CloseOnContextDone,
 		option.DisableBuildCache,
 		option.CacheDir,
 		option.QuickJSWasmBytes,
-	); err != nil {
+	)
+	if err != nil {
 		return nil, fmt.Errorf("failed to create global compiled module: %w", err)
 	}
 
@@ -138,13 +288,12 @@ func New(options ...Option) (runtime *Runtime, err error) {
 
 	runtime.wrt = wazero.NewRuntimeWithConfig(
 		option.Context,
-		cachedRuntimeConfig,
+		runtimeConfig,
 	)
 
-	// wazero >= v1.12 resolves import signatures by per-store FunctionTypeID, so a
-	// CompiledModule produced on another runtime carries foreign type IDs and fails
-	// instantiation with a signature mismatch. Compile on this runtime instead; the
-	// shared CompilationCache above keeps it a cache hit.
+	// wazero 1.12 resolves import signatures by per-store FunctionTypeID, so a
+	// CompiledModule from another runtime carries foreign type IDs and fails
+	// instantiation. Compile on this runtime; the shared cache makes it a hit.
 	moduleBytes := wasmBytes
 	if len(option.QuickJSWasmBytes) > 0 {
 		moduleBytes = option.QuickJSWasmBytes
@@ -245,6 +394,11 @@ func (r *Runtime) Close() {
 	if r.module != nil {
 		_ = r.module.Close(r.context)
 		r.module = nil
+	}
+
+	if r.sharedName != "" {
+		sharedProxies.Delete(r.sharedName)
+		r.sharedName = ""
 	}
 
 	// Clear references

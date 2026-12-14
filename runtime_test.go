@@ -231,7 +231,7 @@ func TestRuntime(t *testing.T) {
 
 	t.Run("FreeHandleError", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		rt := must(qjs.New(qjs.Option{Context: ctx}))
+		rt := must(qjs.New(qjs.Option{Context: ctx, CloseOnContextDone: true}))
 		ptr := rt.Malloc(1024)
 		cancel() // Cancel context to simulate error
 		assert.Panics(t, func() {
@@ -630,4 +630,105 @@ func TestPoolCallGoFuncFromJs(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+// TestSharedRuntimeProxyRouting pins that each runtime sharing the wazero
+// runtime still calls the Go functions registered on that runtime.
+func TestSharedRuntimeProxyRouting(t *testing.T) {
+	rt1, err := qjs.New()
+	require.NoError(t, err)
+	defer rt1.Close()
+
+	rt2, err := qjs.New()
+	require.NoError(t, err)
+	defer rt2.Close()
+
+	rt1.Context().SetFunc("instanceValue", func(this *qjs.This) (*qjs.Value, error) {
+		return this.Context().NewInt32(11), nil
+	})
+	rt2.Context().SetFunc("instanceValue", func(this *qjs.This) (*qjs.Value, error) {
+		return this.Context().NewInt32(22), nil
+	})
+
+	v1, err := rt1.Context().Eval("test.js", qjs.Code("instanceValue()"))
+	require.NoError(t, err)
+	defer v1.Free()
+	assert.Equal(t, int32(11), v1.Int32())
+
+	v2, err := rt2.Context().Eval("test.js", qjs.Code("instanceValue()"))
+	require.NoError(t, err)
+	defer v2.Free()
+	assert.Equal(t, int32(22), v2.Int32())
+}
+
+// TestSharedRuntimeGlobalIsolation pins that sharing the wazero runtime does not
+// share wasm linear memory or JS globals between runtimes.
+func TestSharedRuntimeGlobalIsolation(t *testing.T) {
+	rt1, err := qjs.New()
+	require.NoError(t, err)
+	defer rt1.Close()
+
+	rt2, err := qjs.New()
+	require.NoError(t, err)
+	defer rt2.Close()
+
+	v1, err := rt1.Context().Eval("test.js", qjs.Code("globalThis.marker = 'rt1'"))
+	require.NoError(t, err)
+	v1.Free()
+
+	v2, err := rt2.Context().Eval("test.js", qjs.Code("typeof globalThis.marker"))
+	require.NoError(t, err)
+	defer v2.Free()
+	assert.Equal(t, "undefined", v2.String())
+}
+
+// TestSharedRuntimeSurvivesSiblingClose pins that closing one runtime leaves
+// other runtimes on the shared wazero runtime usable and new ones creatable.
+func TestSharedRuntimeSurvivesSiblingClose(t *testing.T) {
+	rt1, err := qjs.New()
+	require.NoError(t, err)
+
+	rt2, err := qjs.New()
+	require.NoError(t, err)
+	defer rt2.Close()
+
+	rt2.Context().SetFunc("instanceValue", func(this *qjs.This) (*qjs.Value, error) {
+		return this.Context().NewInt32(22), nil
+	})
+
+	rt1.Close()
+
+	v2, err := rt2.Context().Eval("test.js", qjs.Code("instanceValue() + 20"))
+	require.NoError(t, err)
+	defer v2.Free()
+	assert.Equal(t, int32(42), v2.Int32())
+
+	rt3, err := qjs.New()
+	require.NoError(t, err)
+	defer rt3.Close()
+
+	v3, err := rt3.Context().Eval("test.js", qjs.Code("40 + 2"))
+	require.NoError(t, err)
+	defer v3.Free()
+	assert.Equal(t, int32(42), v3.Int32())
+}
+
+// TestSharedRuntimeRecoversFromInstantiationError pins that a failed module
+// instantiation does not poison the shared wazero runtime for later runtimes.
+func TestSharedRuntimeRecoversFromInstantiationError(t *testing.T) {
+	_, err := qjs.New(qjs.Option{StartFunctionName: "QJS_Panic"})
+	require.Error(t, err)
+
+	rt, err := qjs.New()
+	require.NoError(t, err)
+	defer rt.Close()
+
+	rt.Context().SetFunc("instanceValue", func(this *qjs.This) (*qjs.Value, error) {
+		return this.Context().NewInt32(42), nil
+	})
+
+	v, err := rt.Context().Eval("test.js", qjs.Code("instanceValue()"))
+	require.NoError(t, err)
+	defer v.Free()
+	assert.Equal(t, int32(42), v.Int32())
 }
