@@ -52,6 +52,11 @@ func (p OwnProperty) String() string {
 	return p.atom.String()
 }
 
+// Free releases the property's atom reference.
+func (p OwnProperty) Free() {
+	p.atom.Free()
+}
+
 func (t *This) Context() *Context {
 	return t.context
 }
@@ -69,7 +74,13 @@ func (t *This) IsAsync() bool {
 }
 
 func (a Atom) Free() {
-	a.context.Call("JS_FreeAtom", a.context.Raw(), a.Raw())
+	if a.Value == nil || a.handle == nil || a.handle.raw == 0 || a.context.runtime.moduleClosed() {
+		return
+	}
+
+	raw := a.handle.raw
+	a.context.Call("JS_FreeAtom", a.context.Raw(), raw)
+	a.handle.raw = 0
 }
 
 func (a Atom) String() string {
@@ -225,6 +236,7 @@ func (v *Value) GetOwnPropertyNames() (_ []string, err error) {
 
 	for i := range names {
 		names[i] = pList[i].String()
+		pList[i].Free()
 	}
 
 	return names, nil
@@ -280,8 +292,12 @@ func (v *Value) GetOwnProperties() []OwnProperty {
 
 // FreePropertyEnum releases a JSPropertyEnum array allocated by QuickJS.
 // The array is a QuickJS allocation, so it goes back through js_free rather than
-// libc free. The atoms it carried stay owned by the values built from it.
+// libc free. The atoms stay owned by the returned OwnProperty values.
 func (c *Context) FreePropertyEnum(addr uint64) {
+	if c.runtime.moduleClosed() {
+		return
+	}
+
 	c.Call("QJS_FreePropertyEnum", c.Raw(), addr)
 }
 
@@ -600,17 +616,17 @@ func (v *Value) ForEach(fn func(key *Value, value *Value)) {
 		keyValue := key.ToValue()
 		if keyValue.String() == "length" {
 			keyValue.Free()
+			key.Free()
 
 			continue // Skip the length property
 		}
 
 		value := v.GetProperty(keyValue)
 		fn(keyValue, value)
-		key.Free()
 
-		if !value.IsFunction() {
-			value.Free()
-		}
+		keyValue.Free()
+		key.Free()
+		value.Free()
 	}
 }
 

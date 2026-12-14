@@ -2,6 +2,7 @@ package qjs_test
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"slices"
 	"testing"
@@ -922,4 +923,106 @@ func TestPropertySettersDoNotConsumeCallerReference(t *testing.T) {
 			}
 		})
 	}
+}
+
+func propertyEnumerationGrowth(t *testing.T, enumerate func(*qjs.Context, int)) int64 {
+	t.Helper()
+
+	rt, ctx := setupTestContext(t)
+	defer rt.Close()
+
+	for i := 0; i < 200; i++ {
+		enumerate(ctx, i)
+	}
+
+	before := rt.Mem().Size()
+
+	const iterations = 4000
+	for i := 0; i < iterations; i++ {
+		enumerate(ctx, i)
+	}
+
+	return int64(rt.Mem().Size()) - int64(before)
+}
+
+func TestValuePropertyEnumerationDoesNotLeakAtoms(t *testing.T) {
+	const onePage = 64 * 1024
+
+	t.Run("GetOwnPropertyNames", func(t *testing.T) {
+		growth := propertyEnumerationGrowth(t, func(ctx *qjs.Context, i int) {
+			obj, err := ctx.Eval("t.js", qjs.Code(fmt.Sprintf("({p%d: 1})", i)))
+			require.NoError(t, err)
+			defer obj.Free()
+
+			names, err := obj.GetOwnPropertyNames()
+			require.NoError(t, err)
+			assert.Equal(t, []string{fmt.Sprintf("p%d", i)}, names)
+		})
+
+		assert.LessOrEqual(t, growth, int64(onePage))
+	})
+
+	t.Run("GetOwnProperties", func(t *testing.T) {
+		growth := propertyEnumerationGrowth(t, func(ctx *qjs.Context, i int) {
+			obj, err := ctx.Eval("t.js", qjs.Code(fmt.Sprintf("({p%d: 1})", i)))
+			require.NoError(t, err)
+			defer obj.Free()
+
+			props := obj.GetOwnProperties()
+			require.Len(t, props, 1)
+			assert.Equal(t, fmt.Sprintf("p%d", i), props[0].String())
+			props[0].Free()
+		})
+
+		assert.LessOrEqual(t, growth, int64(onePage))
+	})
+
+	t.Run("ForEach", func(t *testing.T) {
+		growth := propertyEnumerationGrowth(t, func(ctx *qjs.Context, i int) {
+			obj, err := ctx.Eval("t.js", qjs.Code(fmt.Sprintf("({p%d: 1})", i)))
+			require.NoError(t, err)
+			defer obj.Free()
+
+			seen := 0
+			obj.ForEach(func(key, value *qjs.Value) {
+				seen++
+			})
+			assert.Equal(t, 1, seen)
+		})
+
+		assert.LessOrEqual(t, growth, int64(onePage))
+	})
+
+	t.Run("ForEachFunctionValue", func(t *testing.T) {
+		growth := propertyEnumerationGrowth(t, func(ctx *qjs.Context, i int) {
+			obj, err := ctx.Eval("t.js", qjs.Code(fmt.Sprintf("({p%d: function(){}})", i)))
+			require.NoError(t, err)
+			defer obj.Free()
+
+			seen := 0
+			obj.ForEach(func(key, value *qjs.Value) {
+				assert.True(t, value.IsFunction())
+				seen++
+			})
+			assert.Equal(t, 1, seen)
+		})
+
+		assert.LessOrEqual(t, growth, int64(onePage))
+	})
+}
+
+func TestValueForEachSkipsArrayLength(t *testing.T) {
+	rt, ctx := setupTestContext(t)
+	defer rt.Close()
+
+	arr, err := ctx.Eval("t.js", qjs.Code("[10, 20]"))
+	require.NoError(t, err)
+	defer arr.Free()
+
+	got := map[string]string{}
+	arr.ForEach(func(key, value *qjs.Value) {
+		got[key.String()] = value.String()
+	})
+
+	assert.Equal(t, map[string]string{"0": "10", "1": "20"}, got)
 }
