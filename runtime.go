@@ -218,7 +218,7 @@ func ensureSharedRuntime(
 
 		if _, err := wrt.NewHostModuleBuilder("env").
 			NewFunctionBuilder().
-			WithFunc(sharedFuncProxy).
+			WithGoModuleFunction(api.GoModuleFunc(sharedProxyFunction), jsProxyParamTypes, jsProxyResultTypes).
 			Export("jsFunctionProxy").
 			Instantiate(ctx); err != nil {
 			_ = wrt.Close(context.Background())
@@ -386,9 +386,18 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to instantiate WASI: %w", err)
 	}
 
-	if _, err := runtime.wrt.NewHostModuleBuilder("env").
-		NewFunctionBuilder().
-		WithFunc(option.ProxyFunction).
+	proxyBuilder := runtime.wrt.NewHostModuleBuilder("env").NewFunctionBuilder()
+	if proxy, ok := option.ProxyFunction.(JsFunctionProxy); ok {
+		proxyBuilder = proxyBuilder.WithGoModuleFunction(
+			hostProxyFunction(proxy),
+			jsProxyParamTypes,
+			jsProxyResultTypes,
+		)
+	} else {
+		proxyBuilder = proxyBuilder.WithFunc(option.ProxyFunction)
+	}
+
+	if _, err := proxyBuilder.
 		Export("jsFunctionProxy").
 		Instantiate(option.Context); err != nil {
 		return nil, fmt.Errorf("failed to setup host module: %w", err)
@@ -593,6 +602,7 @@ func (r *Runtime) initializeRuntime() {
 
 	r.context.handle = r.Call("QJS_GetContext", r.handle.raw)
 	r.context.runtime = r
+	r.registry.registerContext(uint32(r.context.Raw()), r.context)
 }
 
 func (r *Runtime) call(name string, args ...uint64) uint64 {

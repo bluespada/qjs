@@ -2,7 +2,7 @@ package qjs
 
 import (
 	"context"
-	"encoding/binary"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -12,15 +12,17 @@ import (
 // ProxyRegistry stores Go functions that can be called from JavaScript.
 // It provides thread-safe registration and retrieval of functions with automatic ID generation.
 type ProxyRegistry struct {
-	nextID  uint64
-	mu      sync.RWMutex
-	proxies map[uint64]any
+	nextID   uint64
+	mu       sync.RWMutex
+	proxies  map[uint64]any
+	contexts map[uint32]*Context
 }
 
 // NewProxyRegistry creates a new thread-safe proxy registry.
 func NewProxyRegistry() *ProxyRegistry {
 	return &ProxyRegistry{
-		proxies: make(map[uint64]any),
+		proxies:  make(map[uint64]any),
+		contexts: make(map[uint32]*Context),
 	}
 }
 
@@ -89,7 +91,25 @@ func (r *ProxyRegistry) Len() int {
 func (r *ProxyRegistry) Clear() {
 	r.mu.Lock()
 	r.proxies = make(map[uint64]any)
+	r.contexts = make(map[uint32]*Context)
 	r.mu.Unlock()
+}
+
+func (r *ProxyRegistry) registerContext(raw uint32, ctx *Context) {
+	r.mu.Lock()
+	if r.contexts == nil {
+		r.contexts = make(map[uint32]*Context)
+	}
+	r.contexts[raw] = ctx
+	r.mu.Unlock()
+}
+
+func (r *ProxyRegistry) contextByPointer(raw uint32) (*Context, bool) {
+	r.mu.RLock()
+	ctx, ok := r.contexts[raw]
+	r.mu.RUnlock()
+
+	return ctx, ok
 }
 
 // JsFunctionProxy is the Go host function that will be imported by the WASM module.
@@ -112,24 +132,65 @@ type JsFunctionProxy = func(
 	argv uint32,
 ) (rs uint64)
 
+var (
+	jsProxyParamTypes  = []api.ValueType{api.ValueTypeI32, api.ValueTypeI64, api.ValueTypeI32, api.ValueTypeI32}
+	jsProxyResultTypes = []api.ValueType{api.ValueTypeI64}
+)
+
+func hostProxyFunction(proxy JsFunctionProxy) api.GoModuleFunc {
+	return func(ctx context.Context, mod api.Module, stack []uint64) {
+		stack[0] = proxy(
+			ctx,
+			mod,
+			api.DecodeU32(stack[0]),
+			stack[1],
+			api.DecodeU32(stack[2]),
+			api.DecodeU32(stack[3]),
+		)
+	}
+}
+
+func sharedProxyFunction(ctx context.Context, mod api.Module, stack []uint64) {
+	stack[0] = sharedFuncProxy(
+		ctx,
+		mod,
+		api.DecodeU32(stack[0]),
+		stack[1],
+		api.DecodeU32(stack[2]),
+		api.DecodeU32(stack[3]),
+	)
+}
+
 // createFuncProxyWithRegistry creates a WASM function proxy that bridges JavaScript function calls to Go functions.
 // It handles parameter extraction, error recovery, and result conversion between JS and Go.
 func createFuncProxyWithRegistry(registry *ProxyRegistry) JsFunctionProxy {
 	return func(
 		_ context.Context,
 		module api.Module,
-		_ uint32,
+		jsCtx uint32,
 		thisVal uint64,
 		argc uint32,
 		argv uint32,
 	) (rs uint64) {
-		goFunc, this := getProxyFuncParams(registry, module.Memory(), thisVal, argc, argv)
+		var this *This
 
 		defer func() {
 			if r := recover(); r != nil {
+				if this == nil {
+					ctx, ok := registry.contextByPointer(jsCtx)
+					if !ok {
+						panic(r)
+					}
+
+					this = &This{context: ctx}
+				}
+
 				rs = handlePanicRecovery(this, r)
 			}
 		}()
+
+		var goFunc Function
+		goFunc, this = getProxyFuncParams(registry, module.Memory(), thisVal, argc, argv)
 
 		result, err := goFunc(this)
 		if err != nil {
@@ -160,7 +221,7 @@ func validateAndReturnResult(this *This, result *Value) uint64 {
 	}
 
 	if result == nil {
-		return this.context.NewUndefined().Raw()
+		return jsMKVal(jsTagUndefined, 0)
 	}
 
 	return result.Raw()
@@ -175,54 +236,46 @@ func getProxyFuncParams(
 	argc uint32,
 	argv uint32,
 ) (Function, *This) {
-	args := readArgsFromWasmMem(mem, argc, argv)
-	functionHandle := args[0]  // The first argument is the function ID
-	jsContextHandle := args[1] // The second argument is the context ID
-	isAsync := args[2]         // The third argument is the async flag
+	if argc < 4 {
+		panic(fmt.Errorf("qjs: proxy call with %d arguments", argc))
+	}
+
+	functionHandle := readProxyWord(mem, argv)
+	jsContextHandle := readProxyWord(mem, argv+8)
+	isAsync := readProxyWord(mem, argv+16)
 
 	goFunc, goContext := retrieveGoResources(registry, functionHandle, jsContextHandle)
-	promise := extractPromiseIfAsync(goContext, args, isAsync)
-	fnArgs := extractFunctionArguments(goContext, args)
-	this := createThisContext(goContext, thisRef, fnArgs, promise, isAsync)
+	this := &This{
+		context: goContext,
+		Value:   goContext.NewValue(NewHandle(goContext.runtime, thisRef)),
+		isAsync: isAsync != 0,
+	}
+
+	if this.isAsync {
+		this.promise = goContext.NewValue(NewHandle(goContext.runtime, readProxyWord(mem, argv+24)))
+	}
+
+	argCount := int(argc) - 4
+	if argCount <= len(this.argBuf) {
+		this.args = this.argBuf[:argCount]
+	} else {
+		this.args = make([]*Value, argCount)
+	}
+
+	for i := range argCount {
+		this.args[i] = goContext.cloneValueFromRaw(readProxyWord(mem, argv+32+uint32(i)*8))
+	}
 
 	return goFunc, this
 }
 
-// extractPromiseIfAsync extracts the promise handle for async functions.
-func extractPromiseIfAsync(context *Context, args []uint64, isAsync uint64) *Value {
-	if isAsync == 0 {
-		return context.NewUndefined()
+func readProxyWord(mem api.Memory, offset uint32) uint64 {
+	word, ok := mem.ReadUint64Le(offset)
+	if !ok {
+		panic(fmt.Errorf("qjs: proxy read out of bounds at %d", offset))
 	}
 
-	promiseHandle := args[3]
-
-	return context.NewValue(NewHandle(context.runtime, promiseHandle))
-}
-
-// extractFunctionArguments extracts and clones function arguments from WASM memory.
-func extractFunctionArguments(context *Context, args []uint64) []*Value {
-	fnArgs := make([]*Value, len(args)-4)
-	for i := range fnArgs {
-		argHandle := args[4+i]
-		arg := context.NewValue(NewHandle(context.runtime, argHandle))
-		fnArgs[i] = arg.Clone()
-	}
-
-	return fnArgs
-}
-
-// createThisContext creates the This context for function execution.
-func createThisContext(context *Context, thisRef uint64, args []*Value, promise *Value, isAsync uint64) *This {
-	thisValue := context.NewValue(NewHandle(context.runtime, thisRef))
-	this := &This{
-		context: context,
-		Value:   thisValue,
-		args:    args,
-		promise: promise,
-		isAsync: isAsync != 0,
-	}
-
-	return this
+	return word
 }
 
 // retrieveGoResources retrieves and validates Go function and context from the registry.
@@ -238,20 +291,4 @@ func retrieveGoResources(
 	goContext, _ := jsContext.(*Context)
 
 	return goFunc, goContext
-}
-
-// readArgsFromWasmMem reads the argument array from WASM memory with proper validation.
-// Each argument is 8 bytes (uint64) in little-endian format.
-func readArgsFromWasmMem(mem api.Memory, argc uint32, argv uint32) []uint64 {
-	args := make([]uint64, argc)
-
-	for i := range argc {
-		// Calculate the offset for the i-th argument
-		offset := argv + (i * 8)
-		data, _ := mem.Read(offset, 8)
-		// Convert the 8 bytes to a uint64 (little-endian encoding)
-		args[i] = binary.LittleEndian.Uint64(data)
-	}
-
-	return args
 }

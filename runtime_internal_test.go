@@ -1,7 +1,11 @@
 package qjs
 
 import (
+	"context"
+	"errors"
 	"testing"
+
+	"github.com/tetratelabs/wazero/api"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,4 +53,73 @@ func TestRuntimeSharesWazeroRuntimeByConfig(t *testing.T) {
 	assert.Same(t, first.wrt, second.wrt)
 	assert.Same(t, closeFirst.wrt, closeSecond.wrt)
 	assert.NotSame(t, first.wrt, closeFirst.wrt)
+}
+
+func TestCustomProxyFunctionRunsForSharedAndDedicatedRuntimes(t *testing.T) {
+	tests := []struct {
+		name   string
+		option Option
+	}{
+		{name: "shared", option: Option{}},
+		{name: "dedicated", option: Option{DisableBuildCache: true}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			proxy := JsFunctionProxy(func(
+				_ context.Context,
+				_ api.Module,
+				_ uint32,
+				_ uint64,
+				_ uint32,
+				_ uint32,
+			) uint64 {
+				calls++
+
+				return jsMKVal(jsTagUndefined, 0)
+			})
+			option := tt.option
+			option.ProxyFunction = proxy
+
+			rt, err := New(option)
+			require.NoError(t, err)
+			defer rt.Close()
+
+			ctx := rt.Context()
+			ctx.SetFunc("proxied", func(*This) (*Value, error) {
+				return nil, errors.New("unreachable")
+			})
+
+			result, err := ctx.Eval("test.js", Code("proxied()"))
+			require.NoError(t, err)
+			defer result.Free()
+
+			assert.True(t, result.IsUndefined())
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestProxyParsingPanicBecomesJSException(t *testing.T) {
+	rt, err := New()
+	require.NoError(t, err)
+	defer rt.Close()
+
+	proxy := createFuncProxyWithRegistry(rt.registry)
+	result := proxy(
+		context.Background(),
+		rt.module,
+		uint32(rt.context.Raw()),
+		0,
+		4,
+		0xFFFFFFF0,
+	)
+
+	assert.NotZero(t, result)
+	require.True(t, rt.context.HasException())
+
+	exception := rt.context.Exception()
+	require.Error(t, exception)
+	assert.Contains(t, exception.Error(), "out of bounds")
 }

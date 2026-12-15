@@ -16,7 +16,7 @@ func Min(a, b int) int {
 }
 
 func IsImplementError(rtype reflect.Type) bool {
-	return rtype.Implements(reflect.TypeOf((*error)(nil)).Elem())
+	return rtype.Implements(errorRType)
 }
 
 // IsImplementsJSONUnmarshaler checks if a type implements json.Unmarshaler.

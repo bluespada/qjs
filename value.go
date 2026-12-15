@@ -3,6 +3,7 @@ package qjs
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"time"
 	"unsafe"
@@ -24,6 +25,7 @@ type This struct {
 
 	context *Context
 	args    []*Value
+	argBuf  [4]*Value
 	promise *Value
 	isAsync bool
 }
@@ -66,6 +68,10 @@ func (t *This) Args() []*Value {
 }
 
 func (t *This) Promise() *Value {
+	if t.promise == nil {
+		t.promise = t.context.NewUndefined()
+	}
+
 	return t.promise
 }
 
@@ -108,7 +114,10 @@ func (v *Value) Raw() uint64 {
 
 func (v *Value) Free() {
 	if v != nil && v.Raw() != 0 {
-		v.context.FreeJsValue(v.handle.raw)
+		if jsValueHasRefCount(v.handle.raw) {
+			v.context.FreeJsValue(v.handle.raw)
+		}
+
 		v.handle.raw = 0
 	}
 }
@@ -126,7 +135,12 @@ func (v *Value) Call(name string, args ...uint64) *Value {
 }
 
 func (v *Value) Clone() *Value {
-	return v.Call("QJS_CloneValue", v.Ctx(), v.Raw())
+	raw := v.Raw()
+	if !jsValueHasRefCount(raw) {
+		return v.context.newImmediateValue(raw)
+	}
+
+	return v.Call("QJS_CloneValue", v.Ctx(), raw)
 }
 
 func (v *Value) Type() string {
@@ -449,19 +463,31 @@ func (v *Value) Exception() error {
 }
 
 func (v *Value) IsNumber() bool {
-	return v.Call("QJS_IsNumber", v.Raw()).handle.Bool()
+	tag := v.tag()
+
+	return tag == jsTagInt || isJSFloat64Tag(tag)
 }
 
 func (v *Value) IsNaN() bool {
+	if f, ok := v.numberFloat64(); ok {
+		return math.IsNaN(f)
+	}
+
 	return v.String() == "NaN"
 }
 
 func (v *Value) IsInfinity() bool {
+	if f, ok := v.numberFloat64(); ok {
+		return math.IsInf(f, 1)
+	}
+
 	return v.String() == "Infinity"
 }
 
 func (v *Value) IsBigInt() bool {
-	return v.Call("QJS_IsBigInt", v.Raw()).handle.Bool()
+	tag := v.tag()
+
+	return tag == jsTagBigInt || tag == jsTagShortBigInt
 }
 
 func (v *Value) IsDate() bool {
@@ -469,15 +495,15 @@ func (v *Value) IsDate() bool {
 }
 
 func (v *Value) IsBool() bool {
-	return v.Call("QJS_IsBool", v.Raw()).handle.Bool()
+	return v.tag() == jsTagBool
 }
 
 func (v *Value) IsNull() bool {
-	return v.Call("QJS_IsNull", v.Raw()).handle.Bool()
+	return v.tag() == jsTagNull
 }
 
 func (v *Value) IsUndefined() bool {
-	return v.Call("QJS_IsUndefined", v.Raw()).handle.Bool()
+	return v.tag() == jsTagUndefined
 }
 
 // func (v *Value) IsException() bool {
@@ -485,15 +511,17 @@ func (v *Value) IsUndefined() bool {
 // }
 
 func (v *Value) IsUninitialized() bool {
-	return v.Call("QJS_IsUninitialized", v.Raw()).handle.Bool()
+	return v.tag() == jsTagUninitialized
 }
 
 func (v *Value) IsString() bool {
-	return v.Call("QJS_IsString", v.Raw()).handle.Bool()
+	tag := v.tag()
+
+	return tag == jsTagString || tag == jsTagStringRope
 }
 
 func (v *Value) IsSymbol() bool {
-	return v.Call("QJS_IsSymbol", v.Raw()).handle.Bool()
+	return v.tag() == jsTagSymbol
 }
 
 func (v *Value) IsQJSProxyValue() bool {
@@ -501,7 +529,7 @@ func (v *Value) IsQJSProxyValue() bool {
 }
 
 func (v *Value) IsObject() bool {
-	return v.Call("QJS_IsObject", v.Raw()).handle.Bool()
+	return v.tag() == jsTagObject
 }
 
 func (v *Value) IsArray() bool {
@@ -691,7 +719,12 @@ func (v *Value) DateTime(tzs ...string) *time.Time {
 
 // Bool returns the boolean value of the value.
 func (v *Value) Bool() bool {
-	return v.Call("JS_ToBool", v.Ctx(), v.Raw()).handle.Bool()
+	raw := v.Raw()
+	if jsValueTag(raw) == jsTagBool {
+		return int32(raw) != 0
+	}
+
+	return v.Call("JS_ToBool", v.Ctx(), raw).handle.Bool()
 }
 
 // Int32 returns the int32 value of the value.
@@ -711,6 +744,10 @@ func (v *Value) Uint32() uint32 {
 
 // Float64 returns the float64 value of the value.
 func (v *Value) Float64() float64 {
+	if f, ok := v.numberFloat64(); ok {
+		return f
+	}
+
 	return v.Call("QJS_ToFloat64", v.Ctx(), v.Raw()).handle.Float64()
 }
 

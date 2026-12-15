@@ -143,12 +143,12 @@ func (c *Context) NewUninitialized() *Value {
 
 // NewNull creates a new null JavaScript value.
 func (c *Context) NewNull() *Value {
-	return c.Call("JS_NewNull")
+	return c.newImmediateValue(jsMKVal(jsTagNull, 0))
 }
 
 // NewUndefined creates a new undefined JavaScript value.
 func (c *Context) NewUndefined() *Value {
-	return c.Call("JS_NewUndefined")
+	return c.newImmediateValue(jsMKVal(jsTagUndefined, 0))
 }
 
 // NewDate creates a new JavaScript Date object from the given time.
@@ -160,27 +160,35 @@ func (c *Context) NewDate(t *time.Time) *Value {
 
 // NewBool creates a new JavaScript boolean value.
 func (c *Context) NewBool(b bool) *Value {
-	boolVal := uint64(0)
+	boolVal := uint32(0)
 	if b {
 		boolVal = 1
 	}
 
-	return c.Call("QJS_NewBool", c.Raw(), boolVal)
+	return c.newImmediateValue(jsMKVal(jsTagBool, boolVal))
 }
 
 // NewUint32 creates a new JavaScript number from uint32.
 func (c *Context) NewUint32(v uint32) *Value {
-	return c.Call("QJS_NewUint32", c.Raw(), uint64(v))
+	if v <= math.MaxInt32 {
+		return c.NewInt32(int32(v))
+	}
+
+	return c.NewFloat64(float64(v))
 }
 
 // NewInt32 creates a new JavaScript number from int32.
 func (c *Context) NewInt32(v int32) *Value {
-	return c.Call("QJS_NewInt32", c.Raw(), uint64(v))
+	return c.newImmediateValue(jsMKVal(jsTagInt, uint32(v)))
 }
 
 // NewInt64 creates a new JavaScript number from int64.
 func (c *Context) NewInt64(v int64) *Value {
-	return c.Call("QJS_NewInt64", c.Raw(), uint64(v))
+	if v >= math.MinInt32 && v <= math.MaxInt32 {
+		return c.NewInt32(int32(v))
+	}
+
+	return c.NewFloat64(float64(v))
 }
 
 // NewBigInt64 creates a new JavaScript BigInt from int64.
@@ -195,7 +203,7 @@ func (c *Context) NewBigUint64(v uint64) *Value {
 
 // NewFloat64 creates a new JavaScript number from float64.
 func (c *Context) NewFloat64(v float64) *Value {
-	return c.Call("QJS_NewFloat64", c.Raw(), math.Float64bits(v))
+	return c.newImmediateValue(jsEncodeFloat64(v))
 }
 
 // NewString creates a new JavaScript string value.
@@ -278,7 +286,7 @@ func (c *Context) NewError(e error) *Value {
 
 // HasException returns true if there is a pending exception.
 func (c *Context) HasException() bool {
-	return c.Call("JS_HasException", c.Raw()).Bool()
+	return int32(c.runtime.call("JS_HasException", c.Raw())) != 0
 }
 
 // Exception returns and clears the current pending exception.

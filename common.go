@@ -215,14 +215,16 @@ type Tracker[T uintptr | uint64] struct {
 
 // NewTracker creates a new conversion context for tracking circular references.
 func NewTracker[T uintptr | uint64]() *Tracker[T] {
-	return &Tracker[T]{
-		processing: make(map[T]bool),
-	}
+	return &Tracker[T]{}
 }
 
 // Track registers an object for circular reference detection.
 // Returns true if the object is already being processed (circular reference detected).
 func (tracker *Tracker[T]) Track(ptr T) bool {
+	if tracker.processing == nil {
+		tracker.processing = make(map[T]bool)
+	}
+
 	if tracker.processing[ptr] {
 		return true
 	}

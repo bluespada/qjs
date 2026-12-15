@@ -2,7 +2,10 @@ package qjs
 
 import (
 	"fmt"
+	"math"
 	"reflect"
+	"sync"
+	"sync/atomic"
 )
 
 // FuncToJS converts a Go function to a JavaScript function.
@@ -42,14 +45,16 @@ func FuncToJS(c *Context, v any) (_ *Value, err error) {
 		return nil, err
 	}
 
+	plan := getFuncArgPlan(fnType)
+
 	return c.Function(func(this *This) (*Value, error) {
-		goArgs, err := JsFuncArgsToGo(this.Args(), fnType)
+		goArgs, err := plan.convertArgs(this.Args())
 		if err != nil {
 			return nil, err
 		}
 
 		var results []reflect.Value
-		if fnType.IsVariadic() {
+		if plan.variadic {
 			results = rval.CallSlice(goArgs)
 		} else {
 			results = rval.Call(goArgs)
@@ -59,17 +64,156 @@ func FuncToJS(c *Context, v any) (_ *Value, err error) {
 	}), nil
 }
 
-// JsFuncArgsToGo converts JS arguments to Go arguments in both variadic and non-variadic functions,
-// filling missing arguments with zero values.
-func JsFuncArgsToGo(jsArgs []*Value, fnType reflect.Type) ([]reflect.Value, error) {
-	numGoArgs := fnType.NumIn()
-	goArgs := make([]reflect.Value, 0, numGoArgs)
-	numJSArgs := len(jsArgs)
+type funcArgPlan struct {
+	argTypes []reflect.Type
+	decoders []scalarArgDecoder
+	variadic bool
+	numIn    int
+}
 
-	if fnType.IsVariadic() {
-		fixedArgs := Min(numGoArgs-1, numJSArgs)
+type scalarArgDecoder struct {
+	targetType reflect.Type
+	kind       reflect.Kind
+}
+
+const maxFuncArgPlans = 1024
+
+var (
+	funcArgPlans     sync.Map
+	funcArgPlanCount atomic.Int64
+)
+
+func getFuncArgPlan(fnType reflect.Type) *funcArgPlan {
+	if cached, ok := funcArgPlans.Load(fnType); ok {
+		if plan, ok := cached.(*funcArgPlan); ok {
+			return plan
+		}
+	}
+
+	numIn := fnType.NumIn()
+	plan := &funcArgPlan{
+		argTypes: make([]reflect.Type, numIn),
+		decoders: make([]scalarArgDecoder, numIn),
+		variadic: fnType.IsVariadic(),
+		numIn:    numIn,
+	}
+
+	for i := range numIn {
+		argType := fnType.In(i)
+		plan.argTypes[i] = argType
+
+		if isScalarArgKind(argType.Kind()) {
+			plan.decoders[i] = scalarArgDecoder{targetType: argType, kind: argType.Kind()}
+		}
+	}
+
+	if funcArgPlanCount.Load() < maxFuncArgPlans {
+		if cached, ok := funcArgPlans.LoadOrStore(fnType, plan); ok {
+			if existing, ok := cached.(*funcArgPlan); ok {
+				return existing
+			}
+		} else {
+			funcArgPlanCount.Add(1)
+		}
+	}
+
+	return plan
+}
+
+func isNumericKind(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Uintptr, reflect.Float32, reflect.Float64,
+		reflect.Complex64, reflect.Complex128:
+		return true
+	default:
+		return false
+	}
+}
+
+func isScalarArgKind(kind reflect.Kind) bool {
+	return kind == reflect.Bool || kind == reflect.String || isNumericKind(kind)
+}
+
+func (d scalarArgDecoder) decode(jsArg *Value) (reflect.Value, bool) {
+	if d.targetType == nil {
+		return reflect.Value{}, false
+	}
+
+	raw := jsArg.Raw()
+	switch tag := jsValueTag(raw); {
+	case tag == jsTagInt || isJSFloat64Tag(tag):
+		if !isNumericKind(d.kind) {
+			return reflect.Value{}, false
+		}
+
+		val, _ := jsArg.numberFloat64()
+		if math.IsNaN(val) || math.IsInf(val, 0) || NumericBoundsCheck(val, d.kind) != nil {
+			return reflect.Value{}, false
+		}
+
+		converted, err := FloatToInt(val, d.kind)
+		if err != nil {
+			return reflect.Value{}, false
+		}
+
+		return convertScalarValue(converted, d.targetType)
+	case tag == jsTagString || tag == jsTagStringRope:
+		str := jsArg.String()
+
+		switch {
+		case d.kind == reflect.String:
+			return convertScalarValue(str, d.targetType)
+		case d.kind == reflect.Bool:
+			return convertScalarValue(str != "", d.targetType)
+		case isNumericKind(d.kind):
+			converted, err := StringToNumeric(str, d.targetType)
+			if err != nil {
+				return reflect.Value{}, false
+			}
+
+			return convertScalarValue(converted, d.targetType)
+		}
+	case tag == jsTagBool:
+		if d.kind == reflect.Bool {
+			return convertScalarValue(int32(raw) != 0, d.targetType)
+		}
+	}
+
+	return reflect.Value{}, false
+}
+
+func convertScalarValue(val any, targetType reflect.Type) (reflect.Value, bool) {
+	rv := reflect.ValueOf(val)
+	if rv.Type() == targetType {
+		return rv, true
+	}
+
+	if !rv.Type().ConvertibleTo(targetType) {
+		return reflect.Value{}, false
+	}
+
+	return rv.Convert(targetType), true
+}
+
+func (p *funcArgPlan) decodeArg(jsArg *Value, index int) (reflect.Value, error) {
+	if rv, ok := p.decoders[index].decode(jsArg); ok {
+		return rv, nil
+	}
+
+	return JsArgToGo(jsArg, p.argTypes[index])
+}
+
+func (p *funcArgPlan) convertArgs(jsArgs []*Value) ([]reflect.Value, error) {
+	goArgs := make([]reflect.Value, 0, p.numIn)
+	argsToProcess := Min(len(jsArgs), p.numIn)
+
+	if p.variadic {
+		fixedArgs := Min(p.numIn-1, len(jsArgs))
+
 		for i := range fixedArgs {
-			goVal, err := JsArgToGo(jsArgs[i], fnType.In(i))
+			goVal, err := p.decodeArg(jsArgs[i], i)
 			if err != nil {
 				return nil, newArgConversionErr(i, err)
 			}
@@ -77,8 +221,7 @@ func JsFuncArgsToGo(jsArgs []*Value, fnType reflect.Type) ([]reflect.Value, erro
 			goArgs = append(goArgs, goVal)
 		}
 
-		// Handle variadic slice
-		variadicSlice, err := CreateVariadicSlice(jsArgs[fixedArgs:], fnType.In(numGoArgs-1), fixedArgs)
+		variadicSlice, err := CreateVariadicSlice(jsArgs[fixedArgs:], p.argTypes[p.numIn-1], fixedArgs)
 		if err != nil {
 			return nil, err
 		}
@@ -86,10 +229,8 @@ func JsFuncArgsToGo(jsArgs []*Value, fnType reflect.Type) ([]reflect.Value, erro
 		return append(goArgs, variadicSlice), nil
 	}
 
-	// Limit JS args to Go args count to avoid index out of bounds
-	argsToProcess := Min(numJSArgs, numGoArgs)
 	for i := range argsToProcess {
-		goVal, err := JsArgToGo(jsArgs[i], fnType.In(i))
+		goVal, err := p.decodeArg(jsArgs[i], i)
 		if err != nil {
 			return nil, newArgConversionErr(i, err)
 		}
@@ -97,12 +238,17 @@ func JsFuncArgsToGo(jsArgs []*Value, fnType reflect.Type) ([]reflect.Value, erro
 		goArgs = append(goArgs, goVal)
 	}
 
-	// Fill missing arguments with zero values
-	for i := argsToProcess; i < numGoArgs; i++ {
-		goArgs = append(goArgs, reflect.Zero(fnType.In(i)))
+	for i := argsToProcess; i < p.numIn; i++ {
+		goArgs = append(goArgs, reflect.Zero(p.argTypes[i]))
 	}
 
 	return goArgs, nil
+}
+
+// JsFuncArgsToGo converts JS arguments to Go arguments in both variadic and non-variadic functions,
+// filling missing arguments with zero values.
+func JsFuncArgsToGo(jsArgs []*Value, fnType reflect.Type) ([]reflect.Value, error) {
+	return getFuncArgPlan(fnType).convertArgs(jsArgs)
 }
 
 // handlePointerArgument processes JS arguments for pointer types.

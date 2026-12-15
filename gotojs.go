@@ -10,6 +10,10 @@ import (
 
 // ToJsValue converts any Go value to a QuickJS value.
 func ToJsValue(c *Context, v any) (*Value, error) {
+	if jsVal := tryConvertScalar(c, v); jsVal != nil {
+		return jsVal, nil
+	}
+
 	jsVal, err := NewTracker[uintptr]().toJsValue(c, v)
 	if err != nil {
 		return nil, fmt.Errorf("[ToJSValue] %w", err)
@@ -188,6 +192,21 @@ func GoSliceToJs(c *Context, rval reflect.Value) (*Value, error) {
 // GoMapToJs converts Go maps to JavaScript objects.
 func GoMapToJs(c *Context, rval reflect.Value) (*Value, error) {
 	return NewTracker[uint64]().GoMapToJs(c, rval)
+}
+
+func tryConvertScalar(c *Context, v any) *Value {
+	switch val := v.(type) {
+	case bool:
+		return c.NewBool(val)
+	case string:
+		return c.NewString(val)
+	case uintptr:
+		return c.NewInt64(int64(val))
+	case int8, int16, int32, int, int64, uint8, uint16, uint32, uint, uint64, float32, float64:
+		return tryConvertNumeric(c, val)
+	default:
+		return nil
+	}
 }
 
 // tryConvertBuiltinTypes handles built-in Go types that don't require reflection.

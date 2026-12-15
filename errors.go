@@ -8,8 +8,9 @@ import (
 )
 
 var (
-	ErrRType                   = reflect.TypeOf((*error)(nil)).Elem()
-	ErrZeroRValue              = reflect.Zero(ErrRType)
+	errorRType                 = reflect.TypeOf((*error)(nil)).Elem()
+	ErrRType                   = errorRType
+	ErrZeroRValue              = reflect.Zero(errorRType)
 	ErrCallFuncOnNonObject     = errors.New("cannot call function on non-object")
 	ErrNotAnObject             = errors.New("value is not an object")
 	ErrObjectNotAConstructor   = errors.New("object not a constructor")
@@ -34,6 +35,8 @@ var (
 	ErrChanSend                = errors.New("channel send would block: buffer full or no receiver ready")
 	ErrChanReceive             = errors.New("channel receive would block: buffer empty or no sender ready")
 	ErrChanCloseReceiveOnly    = errors.New("cannot close receive-only channel")
+	ErrEmptyOpName             = errors.New("op name is required")
+	ErrNilOpFunction           = errors.New("op function is required")
 )
 
 func combineErrors(errs ...error) error {

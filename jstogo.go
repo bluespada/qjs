@@ -10,16 +10,18 @@ import (
 )
 
 func ToGoValue[T any](input *Value, samples ...T) (v T, err error) {
-	registryID := input.GetPropertyStr("__registry_id")
-	if !registryID.IsUndefined() && !registryID.IsNull() {
-		registryVal, ok := input.context.runtime.registry.Get(uint64(registryID.Int64()))
-		if ok {
-			val, ok := registryVal.(T)
-			if !ok {
-				return v, fmt.Errorf("type assertion failed for registry value: expected %T, got %T", v, registryVal)
-			}
+	if input.IsObject() {
+		registryID := input.GetPropertyStr("__registry_id")
+		if !registryID.IsUndefined() && !registryID.IsNull() {
+			registryVal, ok := input.context.runtime.registry.Get(uint64(registryID.Int64()))
+			if ok {
+				val, ok := registryVal.(T)
+				if !ok {
+					return v, fmt.Errorf("type assertion failed for registry value: expected %T, got %T", v, registryVal)
+				}
 
-			return val, nil
+				return val, nil
+			}
 		}
 	}
 
