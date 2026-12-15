@@ -106,10 +106,19 @@ func (r *ProxyRegistry) registerContext(raw uint32, ctx *Context) {
 
 func (r *ProxyRegistry) contextByPointer(raw uint32) (*Context, bool) {
 	r.mu.RLock()
-	ctx, ok := r.contexts[raw]
-	r.mu.RUnlock()
+	defer r.mu.RUnlock()
 
-	return ctx, ok
+	if ctx, ok := r.contexts[raw]; ok {
+		return ctx, true
+	}
+
+	if len(r.contexts) == 1 {
+		for _, ctx := range r.contexts {
+			return ctx, true
+		}
+	}
+
+	return nil, false
 }
 
 // JsFunctionProxy is the Go host function that will be imported by the WASM module.
@@ -176,16 +185,7 @@ func createFuncProxyWithRegistry(registry *ProxyRegistry) JsFunctionProxy {
 
 		defer func() {
 			if r := recover(); r != nil {
-				if this == nil {
-					ctx, ok := registry.contextByPointer(jsCtx)
-					if !ok {
-						panic(r)
-					}
-
-					this = &This{context: ctx}
-				}
-
-				rs = handlePanicRecovery(this, r)
+				rs = recoverProxyPanic(registry, jsCtx, this, r)
 			}
 		}()
 
@@ -199,6 +199,25 @@ func createFuncProxyWithRegistry(registry *ProxyRegistry) JsFunctionProxy {
 
 		return validateAndReturnResult(this, result)
 	}
+}
+
+func recoverProxyPanic(registry *ProxyRegistry, jsCtx uint32, this *This, recovered any) (rs uint64) {
+	defer func() {
+		if recover() != nil {
+			rs = jsMKVal(jsTagUndefined, 0)
+		}
+	}()
+
+	if this == nil {
+		ctx, ok := registry.contextByPointer(jsCtx)
+		if !ok {
+			return jsMKVal(jsTagUndefined, 0)
+		}
+
+		this = &This{context: ctx}
+	}
+
+	return handlePanicRecovery(this, recovered)
 }
 
 // handlePanicRecovery handles panics during Go function execution.

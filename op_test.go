@@ -66,6 +66,7 @@ func TestRegisterOpErrorVariants(t *testing.T) {
 
 	require.NoError(t, ctx.RegisterOps(
 		qjs.NewOp0E("zeroE", func() (int, error) { return 1, nil }),
+		qjs.NewOp1E("incE", func(a int) (int, error) { return a + 1, nil }),
 		qjs.NewOp2E("divide", func(a, b int) (int, error) {
 			if b == 0 {
 				return 0, errors.New("division by zero")
@@ -78,6 +79,7 @@ func TestRegisterOpErrorVariants(t *testing.T) {
 	))
 
 	assert.Equal(t, int64(1), evalValue(t, ctx, "zeroE()").Int64())
+	assert.Equal(t, int64(5), evalValue(t, ctx, "incE(4)").Int64())
 	assert.Equal(t, int64(5), evalValue(t, ctx, "divide(10, 2)").Int64())
 	assert.Equal(t, int64(7), evalValue(t, ctx, "sumE(3, 4)").Int64())
 	assert.Equal(t, "xyz", evalValue(t, ctx, `concatE("x", "y", "z")`).String())
@@ -210,4 +212,43 @@ func TestRegisterOpTypedNilPointerError(t *testing.T) {
 	err := extractErr(ctx.Eval("test.js", qjs.Code("maybeFail(-1)")))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "pointer op error")
+}
+
+type opTypedNilError struct{}
+
+func (*opTypedNilError) Error() string {
+	return "typed nil E error"
+}
+
+func TestRegisterOpErrorVariantsTypedNilError(t *testing.T) {
+	rt, ctx := setupTestContext(t)
+	defer rt.Close()
+
+	require.NoError(t, ctx.RegisterOps(
+		qjs.NewOp0E("nilE0", func() (int, error) {
+			var err *opTypedNilError
+
+			return 1, err
+		}),
+		qjs.NewOp1E("nilE1", func(a int) (int, error) {
+			var err *opTypedNilError
+
+			return a + 1, err
+		}),
+		qjs.NewOp2E("nilE2", func(a, b int) (int, error) {
+			var err *opTypedNilError
+
+			return a + b, err
+		}),
+		qjs.NewOp3E("nilE3", func(a, b, c int) (int, error) {
+			var err *opTypedNilError
+
+			return a + b + c, err
+		}),
+	))
+
+	assert.Equal(t, int64(1), evalValue(t, ctx, "nilE0()").Int64())
+	assert.Equal(t, int64(2), evalValue(t, ctx, "nilE1(1)").Int64())
+	assert.Equal(t, int64(3), evalValue(t, ctx, "nilE2(1, 2)").Int64())
+	assert.Equal(t, int64(6), evalValue(t, ctx, "nilE3(1, 2, 3)").Int64())
 }

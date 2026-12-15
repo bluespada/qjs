@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"math"
 	stdruntime "runtime"
 	"runtime/debug"
 	"sync"
@@ -320,7 +321,11 @@ func newSharedRuntimeInstance(option Option, proxyRegistry *ProxyRegistry) (*Run
 		}
 	}()
 
-	runtime.initializeRuntime()
+	if err := runtime.initializeRuntime(); err != nil {
+		runtime.Close()
+
+		return nil, fmt.Errorf("failed to initialize runtime: %w", err)
+	}
 
 	return runtime, nil
 }
@@ -411,7 +416,11 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to instantiate module: %w", err)
 	}
 
-	runtime.initializeRuntime()
+	if err := runtime.initializeRuntime(); err != nil {
+		runtime.Close()
+
+		return nil, fmt.Errorf("failed to initialize runtime: %w", err)
+	}
 
 	return runtime, nil
 }
@@ -587,7 +596,7 @@ func (r *Runtime) NewStringHandle(v string) *Handle {
 }
 
 // initializeRuntime sets up the runtime components after module instantiation.
-func (r *Runtime) initializeRuntime() {
+func (r *Runtime) initializeRuntime() error {
 	r.funcs = make(map[string][]api.Function)
 	r.malloc = r.module.ExportedFunction("malloc")
 	r.free = r.module.ExportedFunction("free")
@@ -603,6 +612,72 @@ func (r *Runtime) initializeRuntime() {
 	r.context.handle = r.Call("QJS_GetContext", r.handle.raw)
 	r.context.runtime = r
 	r.registry.registerContext(uint32(r.context.Raw()), r.context)
+
+	return validateRuntimeJSValueLayout(r)
+}
+
+var validateRuntimeJSValueLayout = func(r *Runtime) error {
+	return r.validateJSValueLayout()
+}
+
+func (r *Runtime) validateJSValueLayout() error {
+	if r.context.Raw() == 0 {
+		return fmt.Errorf("%w: QJS_GetContext returned zero", ErrIncompatibleJSValueLayout)
+	}
+
+	intRaw, err := r.probeJSValue("QJS_NewInt32", r.context.Raw(), uint64(uint32(42)))
+	if err != nil {
+		return err
+	}
+
+	floatRaw, err := r.probeJSValue("QJS_NewFloat64", r.context.Raw(), math.Float64bits(3.5))
+	if err != nil {
+		return err
+	}
+
+	return checkJSValueLayout(intRaw, floatRaw)
+}
+
+func (r *Runtime) probeJSValue(name string, args ...uint64) (uint64, error) {
+	fn := r.module.ExportedFunction(name)
+	if fn == nil {
+		return 0, fmt.Errorf("%w: missing export %s", ErrIncompatibleJSValueLayout, name)
+	}
+
+	results, err := fn.Call(r.context, args...)
+	if err != nil {
+		return 0, fmt.Errorf("%w: calling %s: %w", ErrIncompatibleJSValueLayout, name, err)
+	}
+
+	if len(results) == 0 {
+		return 0, fmt.Errorf("%w: %s returned no results", ErrIncompatibleJSValueLayout, name)
+	}
+
+	return results[0], nil
+}
+
+func checkJSValueLayout(intRaw, floatRaw uint64) error {
+	wantInt := jsMKVal(jsTagInt, 42)
+	if intRaw != wantInt {
+		return fmt.Errorf(
+			"%w: QJS_NewInt32(42) returned %#x, want %#x",
+			ErrIncompatibleJSValueLayout,
+			intRaw,
+			wantInt,
+		)
+	}
+
+	wantFloat := jsEncodeFloat64(3.5)
+	if floatRaw != wantFloat {
+		return fmt.Errorf(
+			"%w: QJS_NewFloat64(3.5) returned %#x, want %#x",
+			ErrIncompatibleJSValueLayout,
+			floatRaw,
+			wantFloat,
+		)
+	}
+
+	return nil
 }
 
 func (r *Runtime) call(name string, args ...uint64) uint64 {

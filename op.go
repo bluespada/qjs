@@ -217,7 +217,7 @@ func NewOp0E[R any](name string, fn func() (R, error)) Op {
 
 	return Op{Name: name, Function: func(this *This) (*Value, error) {
 		result, err := fn()
-		if err != nil {
+		if optionalError(err) != nil {
 			return nil, err
 		}
 
@@ -239,7 +239,7 @@ func NewOp1E[A, R any](name string, fn func(A) (R, error)) Op {
 		}
 
 		result, err := fn(a)
-		if err != nil {
+		if optionalError(err) != nil {
 			return nil, err
 		}
 
@@ -269,7 +269,7 @@ func NewOp2E[A, B, R any](name string, fn func(A, B) (R, error)) Op {
 		}
 
 		result, err := fn(a, b)
-		if err != nil {
+		if optionalError(err) != nil {
 			return nil, err
 		}
 
@@ -305,7 +305,7 @@ func NewOp3E[A, B, C, R any](name string, fn func(A, B, C) (R, error)) Op {
 		}
 
 		result, err := fn(a, b, c)
-		if err != nil {
+		if optionalError(err) != nil {
 			return nil, err
 		}
 
