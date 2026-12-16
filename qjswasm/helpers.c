@@ -664,3 +664,84 @@ void QJS_Panic()
     fprintf(stderr, "QJS Panic: Unrecoverable error occurred\n");
     abort();
 }
+
+// Host callback implemented in Go. It returns non-zero when the current
+// execution should be interrupted (context canceled or deadline passed).
+__attribute__((import_module("env"), import_name("qjsInterruptCheck")))
+extern int qjsInterruptCheck(uintptr_t id);
+
+static uintptr_t qjs_interrupt_id = 0;
+
+static int QJS_InterruptHandler(JSContext *ctx, void *opaque)
+{
+    (void)ctx;
+    return qjsInterruptCheck((uintptr_t)opaque);
+}
+
+void QJS_EnableInterruptHandler(QJSRuntime *qjs, uintptr_t id)
+{
+    qjs->interrupt_id = id;
+    qjs_interrupt_id = id;
+    JS_SetInterruptHandler(qjs->runtime, QJS_InterruptHandler, (void *)id);
+}
+
+static int QJS_Interrupted(void)
+{
+    return qjs_interrupt_id != 0 && qjsInterruptCheck(qjs_interrupt_id);
+}
+
+static void QJS_SleepMilliseconds(int ms)
+{
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+// QJS_Await waits for a promise like js_std_await, but checks the host
+// interrupt callback so a timeout or canceled context can break the loop even
+// when no JavaScript is currently executing.
+JSValue QJS_Await(JSContext *ctx, JSValue obj)
+{
+    if (qjs_interrupt_id == 0)
+        return js_std_await(ctx, obj);
+
+    for (;;) {
+        if (QJS_Interrupted()) {
+            JS_FreeValue(ctx, obj);
+            return JS_ThrowInternalError(ctx, "interrupted");
+        }
+
+        int state = JS_PromiseState(ctx, obj);
+        if (state == JS_PROMISE_FULFILLED) {
+            JSValue ret = JS_PromiseResult(ctx, obj);
+            JS_FreeValue(ctx, obj);
+            return ret;
+        }
+        if (state == JS_PROMISE_REJECTED) {
+            JSValue ret = JS_Throw(ctx, JS_PromiseResult(ctx, obj));
+            JS_FreeValue(ctx, obj);
+            return ret;
+        }
+        if (state != JS_PROMISE_PENDING)
+            return obj;
+
+        int delay = js_std_loop_once(ctx);
+        if (delay == -2) {
+            if (QJS_Interrupted()) {
+                JS_FreeValue(ctx, obj);
+                return JS_ThrowInternalError(ctx, "interrupted");
+            }
+            js_std_dump_error(ctx);
+            continue;
+        }
+
+        if (delay > 0) {
+            if (delay > 10)
+                delay = 10;
+            QJS_SleepMilliseconds(delay);
+        } else if (delay < 0) {
+            QJS_SleepMilliseconds(1);
+        }
+    }
+}

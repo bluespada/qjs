@@ -261,9 +261,10 @@ static JSValue qjs_eval_module(JSContext *ctx, QJSEvalOptions opts)
 
     JSValue result = JS_EvalFunction(ctx, module_val);
     if (JS_IsPromise(result))
-        result = js_std_await(ctx, result);
+        result = QJS_Await(ctx, result);
 
-    js_std_loop(ctx);
+    if (!JS_IsException(result))
+        js_std_loop(ctx);
     if (JS_IsException(result))
         return JS_Throw(ctx, JS_GetException(ctx));
 
@@ -301,9 +302,10 @@ JSValue QJS_Eval(JSContext *ctx, QJSEvalOptions opts)
         return JS_Throw(ctx, JS_GetException(ctx));
 
     if (JS_IsPromise(result))
-        result = js_std_await(ctx, result);
+        result = QJS_Await(ctx, result);
 
-    js_std_loop(ctx);
+    if (!JS_IsException(result))
+        js_std_loop(ctx);
     if (JS_HasException(ctx))
         return JS_Throw(ctx, JS_GetException(ctx));
 

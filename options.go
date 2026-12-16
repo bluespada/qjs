@@ -42,12 +42,15 @@ type Option struct {
 	CacheDir           string
 	MemoryLimit        int
 	MaxStackSize       int
-	MaxExecutionTime   int
-	GCThreshold        int
-	QuickJSWasmBytes   []byte
-	ProxyFunction      any
-	Stdout             io.Writer
-	Stderr             io.Writer
+	// MaxExecutionTime is the per-call JavaScript execution budget in
+	// milliseconds. 0 disables it. Custom QuickJSWasmBytes must export
+	// QJS_EnableInterruptHandler.
+	MaxExecutionTime int
+	GCThreshold      int
+	QuickJSWasmBytes []byte
+	ProxyFunction    any
+	Stdout           io.Writer
+	Stderr           io.Writer
 	// FS mounts a read-only filesystem at "/" in place of CWD. DisableFS removes
 	// filesystem access and wins over FS and CWD. DisableClock drops the wall
 	// clock, monotonic clock, and sleep host functions.

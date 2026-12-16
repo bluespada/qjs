@@ -376,7 +376,25 @@ func (c *Context) Function(fn Function, isAsyncs ...bool) *Value {
 }
 
 // Invoke invokes a function with given this value and arguments.
-func (c *Context) Invoke(fn *Value, this *Value, args ...*Value) (*Value, error) {
+func (c *Context) Invoke(fn *Value, this *Value, args ...*Value) (value *Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
+				value = nil
+				err = fmt.Errorf("failed to invoke function: %w", ctxErr)
+
+				return
+			}
+
+			panic(r)
+		}
+	}()
+
+	if err := c.runtime.beginExecution(); err != nil {
+		return nil, fmt.Errorf("failed to invoke function: %w", err)
+	}
+	defer c.runtime.endExecution()
+
 	argc, argvPtr := createJsCallArgs(c, args...)
 	defer c.FreeHandle(argvPtr)
 

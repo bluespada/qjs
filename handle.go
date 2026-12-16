@@ -186,8 +186,14 @@ func (h *Handle) String() string {
 
 	// Check for exceptions in the JavaScript context
 	if h.raw == 0 {
-		if h.runtime != nil && h.runtime.context != nil && h.runtime.context.HasException() {
-			panic(h.runtime.context.Exception())
+		if h.runtime != nil && h.runtime.context != nil {
+			if err := h.runtime.interruptError(); err != nil {
+				panic(err)
+			}
+
+			if h.runtime.context.HasException() {
+				panic(h.runtime.context.Exception())
+			}
 		}
 
 		return ""

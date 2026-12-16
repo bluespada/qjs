@@ -77,6 +77,11 @@ type Runtime struct {
 	freed      atomic.Bool
 	sharedName string
 	funcs      map[string][]api.Function
+
+	interruptID     uint64
+	execDepth       int
+	deadlineNanos   int64
+	interruptReason int32
 }
 
 func compilationContext(ctx context.Context) context.Context {
@@ -221,6 +226,9 @@ func ensureSharedRuntime(
 			NewFunctionBuilder().
 			WithGoModuleFunction(api.GoModuleFunc(sharedProxyFunction), jsProxyParamTypes, jsProxyResultTypes).
 			Export("jsFunctionProxy").
+			NewFunctionBuilder().
+			WithGoModuleFunction(api.GoModuleFunc(interruptHostFunction), interruptParamTypes, interruptResultTypes).
+			Export("qjsInterruptCheck").
 			Instantiate(ctx); err != nil {
 			_ = wrt.Close(context.Background())
 
@@ -404,6 +412,9 @@ func New(options ...Option) (runtime *Runtime, err error) {
 
 	if _, err := proxyBuilder.
 		Export("jsFunctionProxy").
+		NewFunctionBuilder().
+		WithGoModuleFunction(api.GoModuleFunc(interruptHostFunction), interruptParamTypes, interruptResultTypes).
+		Export("qjsInterruptCheck").
 		Instantiate(option.Context); err != nil {
 		return nil, fmt.Errorf("failed to setup host module: %w", err)
 	}
@@ -447,6 +458,11 @@ func (r *Runtime) FreeQJSRuntime() {
 
 	r.freed.Store(true)
 
+	if r.interruptID != 0 {
+		interruptRuntimes.Delete(r.interruptID)
+		r.interruptID = 0
+	}
+
 	if r.moduleClosed() {
 		return
 	}
@@ -458,7 +474,7 @@ func (r *Runtime) FreeQJSRuntime() {
 		}
 	}()
 
-	r.Call("QJS_Free", r.handle.raw)
+	r.callWithContext(context.Background(), "QJS_Free", r.handle.raw)
 }
 
 // Mem returns the WebAssembly memory interface for this runtime.
@@ -495,8 +511,9 @@ func (r *Runtime) Close() {
 		r.sharedName = ""
 	} else if r.wrt != nil {
 		_ = r.wrt.Close(r.option.Context)
-		r.wrt = nil
 	}
+
+	r.wrt = nil
 
 	// Clear references
 	if r.context != nil {
@@ -567,7 +584,7 @@ func (r *Runtime) FreeJsValue(val uint64) {
 		return
 	}
 
-	r.Call("QJS_FreeValue", r.context.Raw(), val)
+	r.callWithContext(context.Background(), "QJS_FreeValue", r.context.Raw(), val)
 }
 
 // NewBytesHandle creates a handle for byte data in WebAssembly memory.
@@ -612,6 +629,16 @@ func (r *Runtime) initializeRuntime() error {
 	r.context.handle = r.Call("QJS_GetContext", r.handle.raw)
 	r.context.runtime = r
 	r.registry.registerContext(uint32(r.context.Raw()), r.context)
+
+	if r.needsInterruptHandler() {
+		if r.module.ExportedFunction("QJS_EnableInterruptHandler") == nil {
+			return errors.New("execution timeout or context cancellation requires a wasm module exporting QJS_EnableInterruptHandler")
+		}
+
+		r.interruptID = interruptSeq.Add(1)
+		interruptRuntimes.Store(r.interruptID, r)
+		r.Call("QJS_EnableInterruptHandler", r.handle.raw, r.interruptID)
+	}
 
 	return validateRuntimeJSValueLayout(r)
 }
@@ -681,18 +708,25 @@ func checkJSValueLayout(intRaw, floatRaw uint64) error {
 }
 
 func (r *Runtime) call(name string, args ...uint64) uint64 {
+	return r.callWithContext(r.context, name, args...)
+}
+
+func (r *Runtime) callWithContext(ctx context.Context, name string, args ...uint64) uint64 {
+	r.beginCall()
+	defer r.endExecution()
+
 	fn := r.acquireFunc(name)
 	if fn == nil {
 		panic(fmt.Errorf("WASM function %s not found", name))
 	}
 
-	results, err := fn.Call(r.context, args...)
+	defer r.releaseFunc(name, fn)
+
+	results, err := fn.Call(ctx, args...)
 	if err != nil {
 		stack := debug.Stack()
 		panic(fmt.Errorf("failed to call %s: %w\nstack: %s", name, err, stack))
 	}
-
-	r.releaseFunc(name, fn)
 
 	if len(results) == 0 {
 		return 0

@@ -378,7 +378,20 @@ func (v *Value) DeleteProperty(name string) bool {
 }
 
 // Invoke call the object's method with the given name and arguments.
-func (v *Value) Invoke(fname string, args ...any) (_ *Value, err error) {
+func (v *Value) Invoke(fname string, args ...any) (value *Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
+				value = nil
+				err = fmt.Errorf("failed to invoke %s: %w", fname, ctxErr)
+
+				return
+			}
+
+			panic(r)
+		}
+	}()
+
 	jsArgs := make([]*Value, len(args))
 	for i, arg := range args {
 		if jsArgs[i], err = ToJsValue(v.context, arg); err != nil {
@@ -391,7 +404,25 @@ func (v *Value) Invoke(fname string, args ...any) (_ *Value, err error) {
 }
 
 // InvokeJS call the object's method with the given name and JS arguments.
-func (v *Value) InvokeJS(fname string, args ...*Value) (*Value, error) {
+func (v *Value) InvokeJS(fname string, args ...*Value) (value *Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
+				value = nil
+				err = fmt.Errorf("failed to invoke %s: %w", fname, ctxErr)
+
+				return
+			}
+
+			panic(r)
+		}
+	}()
+
+	if err := v.context.runtime.beginExecution(); err != nil {
+		return nil, fmt.Errorf("failed to invoke %s: %w", fname, err)
+	}
+	defer v.context.runtime.endExecution()
+
 	if !v.IsObject() {
 		return v.NewUndefined(), ErrCallFuncOnNonObject
 	}
@@ -586,12 +617,30 @@ func (v *Value) Reject(args ...*Value) error {
 	return nil
 }
 
-func (v *Value) Await() (*Value, error) {
+func (v *Value) Await() (value *Value, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
+				value = nil
+				err = fmt.Errorf("failed to await JS promise: %w", ctxErr)
+
+				return
+			}
+
+			panic(r)
+		}
+	}()
+
+	if err := v.context.runtime.beginExecution(); err != nil {
+		return nil, fmt.Errorf("failed to await JS promise: %w", err)
+	}
+	defer v.context.runtime.endExecution()
+
 	if !v.IsPromise() {
 		return nil, newInvalidJsInputErr("Promise", v)
 	}
 
-	result := v.Call("js_std_await", v.Ctx(), v.Raw())
+	result := v.Call("QJS_Await", v.Ctx(), v.Raw())
 
 	return normalizeJsValue(v.context, result)
 }
@@ -681,8 +730,25 @@ func (v *Value) JSONStringify() (_ string, err error) {
 		}
 	}()
 
+	if err := v.context.runtime.beginExecution(); err != nil {
+		return "", fmt.Errorf("failed to stringify JS value: %w", err)
+	}
+	defer v.context.runtime.endExecution()
+
 	result := v.Call("QJS_JSONStringify", v.Ctx(), v.Raw())
 	defer result.handle.Free()
+
+	if err := v.context.runtime.executionError(); err != nil {
+		if v.context.HasException() {
+			_ = v.context.Exception()
+		}
+
+		return "", fmt.Errorf("failed to stringify JS value: %w", err)
+	}
+
+	if v.context.HasException() {
+		return "", fmt.Errorf("failed to stringify JS value: %w", v.context.takeException())
+	}
 
 	return result.handle.StringOwned(), nil
 }
@@ -794,8 +860,27 @@ func (v *Value) New(args ...*Value) *Value {
 	return v.CallConstructor(args...)
 }
 
+func (v *Value) newErrorValue(err error) (result *Value) {
+	if v == nil || v.context == nil || v.context.runtime.moduleClosed() {
+		return nil
+	}
+
+	defer func() {
+		if recover() != nil {
+			result = nil
+		}
+	}()
+
+	return v.context.NewError(err)
+}
+
 // CallConstructor calls the constructor with the given arguments.
 func (v *Value) CallConstructor(args ...*Value) *Value {
+	if err := v.context.runtime.beginExecution(); err != nil {
+		return v.newErrorValue(err)
+	}
+	defer v.context.runtime.endExecution()
+
 	if !v.IsConstructor() {
 		return v.context.NewError(ErrObjectNotAConstructor)
 	}
@@ -804,8 +889,18 @@ func (v *Value) CallConstructor(args ...*Value) *Value {
 	defer v.context.FreeHandle(argvPtr)
 
 	jsCallArgs := []uint64{v.Ctx(), v.Raw(), argc, argvPtr}
+	result := v.Call("JS_CallConstructor", jsCallArgs...)
 
-	return v.Call("JS_CallConstructor", jsCallArgs...)
+	if err := v.context.runtime.executionError(); err != nil {
+		if v.context.HasException() {
+			_ = v.context.Exception()
+		}
+		result.Free()
+
+		return v.newErrorValue(err)
+	}
+
+	return result
 }
 
 // The Consume variants transfer one reference to QuickJS instead of duplicating it.

@@ -149,6 +149,8 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=QJS_NewArrayBufferCopy"
     "LINKER:--export=QJS_Call"
     "LINKER:--export=QJS_GetRuntime"
+    "LINKER:--export=QJS_EnableInterruptHandler"
+    "LINKER:--export=QJS_Await"
     "LINKER:--export=QJS_Panic"
 
     "LINKER:--export=malloc"

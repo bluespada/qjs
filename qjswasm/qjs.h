@@ -52,6 +52,7 @@ typedef struct QJSRuntime
 {
   JSRuntime *runtime;
   JSContext *context;
+  uintptr_t interrupt_id;
 } QJSRuntime;
 
 bool file_exists(const char *path);
@@ -144,5 +145,7 @@ JSValue QJS_NewArrayBufferCopy(JSContext *ctx, uint64_t addr, uint64_t len);
 JSValue QJS_Call(JSContext *ctx, JSValue func, JSValue this, int argc, uint64_t argv);
 JSValue QJS_NewProxyValue(JSContext *ctx, int64_t proxyId);
 QJSRuntime *QJS_GetRuntime();
+void QJS_EnableInterruptHandler(QJSRuntime *qjs, uintptr_t id);
+JSValue QJS_Await(JSContext *ctx, JSValue obj);
 
 void initialize();

@@ -41,6 +41,11 @@ func load(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err e
 		}
 	}()
 
+	if err := c.runtime.beginExecution(); err != nil {
+		return nil, fmt.Errorf("failed to load %s: %w", file, err)
+	}
+	defer c.runtime.endExecution()
+
 	// Module: Force TypeModule() since load only works with modules
 	flags = append(flags, TypeModule())
 	option := createEvalOption(c, file, flags...)
@@ -71,6 +76,11 @@ func eval(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err e
 		}
 	}()
 
+	if err := c.runtime.beginExecution(); err != nil {
+		return nil, fmt.Errorf("failed to evaluate %s: %w", file, err)
+	}
+	defer c.runtime.endExecution()
+
 	option := createEvalOption(c, file, flags...)
 
 	defer option.Free()
@@ -99,6 +109,11 @@ func compile(c *Context, file string, flags ...EvalOptionFunc) (out []byte, err 
 		}
 	}()
 
+	if err := c.runtime.beginExecution(); err != nil {
+		return nil, fmt.Errorf("failed to compile %s: %w", file, err)
+	}
+	defer c.runtime.endExecution()
+
 	option := createEvalOption(c, file, flags...)
 
 	defer option.Free()
@@ -123,10 +138,19 @@ func compile(c *Context, file string, flags ...EvalOptionFunc) (out []byte, err 
 // being used as a JSValue. Freeing such a pointer with JS_FreeValue corrupts the
 // heap; release it with Handle.Free or one of the *Owned readers.
 func normalizePackedResult(c *Context, value *Value) (*Handle, error) {
+	if err := c.runtime.executionError(); err != nil {
+		if c.HasException() {
+			_ = c.Exception()
+		}
+		value.handle.Free()
+
+		return nil, err
+	}
+
 	if c.HasException() {
 		value.handle.Free()
 
-		return nil, c.Exception()
+		return nil, c.takeException()
 	}
 
 	if value.Raw() == 0 {
@@ -136,12 +160,34 @@ func normalizePackedResult(c *Context, value *Value) (*Handle, error) {
 	return value.handle, nil
 }
 
+// takeException reads and clears the pending JS exception. When the execution
+// window was interrupted or its deadline/context expired, that error is
+// returned instead so callers can match it with errors.Is.
+func (c *Context) takeException() error {
+	err := c.Exception()
+	if c.runtime != nil {
+		if execErr := c.runtime.executionError(); execErr != nil {
+			return execErr
+		}
+	}
+
+	return err
+}
+
 func normalizeJsValue(c *Context, value *Value) (*Value, error) {
-	hasException := c.HasException()
-	if hasException {
+	if err := c.runtime.executionError(); err != nil {
+		if c.HasException() {
+			_ = c.Exception()
+		}
 		value.Free()
 
-		return nil, c.Exception()
+		return nil, err
+	}
+
+	if c.HasException() {
+		value.Free()
+
+		return nil, c.takeException()
 	}
 
 	if value.IsError() {
