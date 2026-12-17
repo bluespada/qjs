@@ -379,6 +379,13 @@ func (c *Context) Function(fn Function, isAsyncs ...bool) *Value {
 func (c *Context) Invoke(fn *Value, this *Value, args ...*Value) (value *Value, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			if trap := trapErrorFromPanic(r); trap != nil {
+				value = nil
+				err = fmt.Errorf("failed to invoke function: %w", trap)
+
+				return
+			}
+
 			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
 				value = nil
 				err = fmt.Errorf("failed to invoke function: %w", ctxErr)

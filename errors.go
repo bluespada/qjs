@@ -39,6 +39,8 @@ var (
 	ErrNilOpFunction             = errors.New("op function is required")
 	ErrIncompatibleJSValueLayout = errors.New("incompatible wasm JSValue layout")
 	ErrExecutionTimeout          = errors.New("execution timed out")
+	ErrWasmTrap                  = errors.New("wasm trap")
+	ErrRuntimePoisoned           = errors.New("runtime is poisoned after a wasm trap")
 )
 
 func combineErrors(errs ...error) error {

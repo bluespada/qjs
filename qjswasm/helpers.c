@@ -2,6 +2,11 @@
 #include <sys/stat.h>
 #include <limits.h>
 #include <float.h>
+#include <stdlib.h>
+#ifdef __wasi__
+#include <wasi/wasip1.h>
+#include <wasi/libc-environ.h>
+#endif
 
 #ifdef QJS_DEBUG_RUNTIME_ADDRESS
 /**
@@ -133,6 +138,11 @@ static const JSCFunctionListEntry navigator_proto_funcs[] = {
 
 void js_set_global_objs(JSContext *ctx)
 {
+#ifdef __wasi__
+    // Reactor builds never initialize wasi-libc environ, so std.getenv is empty.
+    __wasilibc_initialize_environ();
+#endif
+
     JSValue global = JS_GetGlobalObject(ctx);
     JS_SetPropertyFunctionList(
         ctx,
@@ -156,7 +166,35 @@ void js_set_global_objs(JSContext *ctx)
     JS_FreeValue(ctx, global);
     JS_FreeValue(ctx, navigator_proto);
 
+#ifdef __wasi__
+    {
+        __wasi_size_t wasi_argc = 0;
+        __wasi_size_t wasi_argv_buf_size = 0;
+        char **wasi_argv = NULL;
+        char *wasi_argv_buf = NULL;
+        int js_argc = 0;
+        char **js_argv = NULL;
+
+        if (__wasi_args_sizes_get(&wasi_argc, &wasi_argv_buf_size) == 0 &&
+            wasi_argc > 0 && wasi_argc <= INT_MAX)
+        {
+            wasi_argv = calloc((size_t)wasi_argc + 1, sizeof(char *));
+            wasi_argv_buf = malloc(wasi_argv_buf_size > 0 ? (size_t)wasi_argv_buf_size : 1);
+            if (wasi_argv != NULL && wasi_argv_buf != NULL &&
+                __wasi_args_get((uint8_t **)wasi_argv, (uint8_t *)wasi_argv_buf) == 0)
+            {
+                js_argc = (int)wasi_argc;
+                js_argv = wasi_argv;
+            }
+        }
+
+        js_std_add_helpers(ctx, js_argc, js_argv);
+        free(wasi_argv);
+        free(wasi_argv_buf);
+    }
+#else
     js_std_add_helpers(ctx, 0, 0);
+#endif
 
     /* make 'std' and 'os' visible to non module code */
     const char *str =

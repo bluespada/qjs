@@ -3,6 +3,9 @@
 #include "./quickjs/cutils.h"
 #include <time.h>
 
+/* Go-side eval flag sent through QJSEvalOptions.eval_flags. QuickJS uses bits 0-7. */
+#define QJS_EVAL_FLAG_MODULE_NAMESPACE (1 << 8)
+
 JSValue JS_NewNull();
 JSValue JS_NewUndefined();
 JSValue JS_NewUninitialized();

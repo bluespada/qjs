@@ -1026,3 +1026,84 @@ func TestValueForEachSkipsArrayLength(t *testing.T) {
 
 	assert.Equal(t, map[string]string{"0": "10", "1": "20"}, got)
 }
+
+func TestAwaitConsumesPromise(t *testing.T) {
+	t.Run("ResolveThenFreeAndReuseHeap", func(t *testing.T) {
+		rt, ctx := setupTestContext(t)
+		defer rt.Close()
+
+		for range 8 {
+			result := must(ctx.Eval("test.js", qjs.Code(`({
+				promise: new Promise((resolve) => resolve(42))
+			})`)))
+			promise := result.GetPropertyStr("promise")
+			result.Free()
+
+			val, err := promise.Await()
+			require.NoError(t, err)
+			require.NotNil(t, val)
+			assert.Equal(t, int32(42), val.Int32())
+			val.Free()
+
+			// Await consumed the promise reference; this Free must be a no-op.
+			assert.NotPanics(t, promise.Free)
+
+			for range 8 {
+				obj := ctx.NewObject()
+				obj.Free()
+			}
+		}
+	})
+
+	t.Run("SecondAwaitReturnsError", func(t *testing.T) {
+		rt, ctx := setupTestContext(t)
+		defer rt.Close()
+
+		result := must(ctx.Eval("test.js", qjs.Code(`({ promise: new Promise((resolve) => resolve(42)) })`)))
+		defer result.Free()
+		promise := result.GetPropertyStr("promise")
+		defer promise.Free()
+
+		val, err := promise.Await()
+		require.NoError(t, err)
+		val.Free()
+
+		_, err = promise.Await()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "expected JS Promise")
+	})
+
+	t.Run("RejectThenFree", func(t *testing.T) {
+		rt, ctx := setupTestContext(t)
+		defer rt.Close()
+
+		result := must(ctx.Eval("test.js", qjs.Code(`({ promise: new Promise((_, reject) => reject(new Error("boom"))) })`)))
+		defer result.Free()
+		promise := result.GetPropertyStr("promise")
+		defer promise.Free()
+
+		val, err := promise.Await()
+		assert.Nil(t, val)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "boom")
+		assert.NotPanics(t, promise.Free)
+	})
+
+	t.Run("InterruptHandlerPathConsumesPromise", func(t *testing.T) {
+		rt, err := qjs.New(qjs.Option{MaxExecutionTime: 1000})
+		require.NoError(t, err)
+		defer rt.Close()
+
+		result, err := rt.Context().Eval("test.js", qjs.Code(`({ promise: new Promise((resolve) => resolve(7)) })`))
+		require.NoError(t, err)
+		defer result.Free()
+		promise := result.GetPropertyStr("promise")
+		defer promise.Free()
+
+		val, err := promise.Await()
+		require.NoError(t, err)
+		defer val.Free()
+		assert.Equal(t, int32(7), val.Int32())
+		assert.NotPanics(t, promise.Free)
+	})
+}

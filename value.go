@@ -18,6 +18,8 @@ type (
 type Value struct {
 	handle  *Handle
 	context *Context
+	// goErr carries an error from a poisoned runtime that cannot call wasm.
+	goErr error
 }
 
 type This struct {
@@ -135,6 +137,10 @@ func (v *Value) Call(name string, args ...uint64) *Value {
 }
 
 func (v *Value) Clone() *Value {
+	if v != nil && v.goErr != nil {
+		return v.context.newGoErrorValue(v.goErr)
+	}
+
 	raw := v.Raw()
 	if !jsValueHasRefCount(raw) {
 		return v.context.newImmediateValue(raw)
@@ -144,6 +150,10 @@ func (v *Value) Clone() *Value {
 }
 
 func (v *Value) Type() string {
+	if v != nil && v.goErr != nil {
+		return "Error"
+	}
+
 	// Check Symbol first, as it is a special case
 	if v.IsSymbol() {
 		return "Symbol"
@@ -336,6 +346,10 @@ func (v *Value) SetProperty(name, val *Value) {
 
 // GetPropertyStr returns the value of the property with the given name.
 func (v *Value) GetPropertyStr(name string) *Value {
+	if v != nil && v.goErr != nil {
+		return v.context.newGoErrorValue(v.goErr)
+	}
+
 	nameVal := v.context.NewStringHandle(name)
 	defer nameVal.Free()
 
@@ -381,6 +395,13 @@ func (v *Value) DeleteProperty(name string) bool {
 func (v *Value) Invoke(fname string, args ...any) (value *Value, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			if trap := trapErrorFromPanic(r); trap != nil {
+				value = nil
+				err = fmt.Errorf("failed to invoke %s: %w", fname, trap)
+
+				return
+			}
+
 			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
 				value = nil
 				err = fmt.Errorf("failed to invoke %s: %w", fname, ctxErr)
@@ -407,6 +428,13 @@ func (v *Value) Invoke(fname string, args ...any) (value *Value, err error) {
 func (v *Value) InvokeJS(fname string, args ...*Value) (value *Value, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			if trap := trapErrorFromPanic(r); trap != nil {
+				value = nil
+				err = fmt.Errorf("failed to invoke %s: %w", fname, trap)
+
+				return
+			}
+
 			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
 				value = nil
 				err = fmt.Errorf("failed to invoke %s: %w", fname, ctxErr)
@@ -479,6 +507,10 @@ func (v *Value) ToByteArray() []byte {
 }
 
 func (v *Value) Exception() error {
+	if v != nil && v.goErr != nil {
+		return v.goErr
+	}
+
 	cause := v.String()
 
 	stack := v.GetPropertyStr("stack")
@@ -568,6 +600,10 @@ func (v *Value) IsArray() bool {
 }
 
 func (v *Value) IsError() bool {
+	if v != nil && v.goErr != nil {
+		return true
+	}
+
 	return v.Call("QJS_IsError", v.Ctx(), v.Raw()).handle.Bool()
 }
 
@@ -618,8 +654,22 @@ func (v *Value) Reject(args ...*Value) error {
 }
 
 func (v *Value) Await() (value *Value, err error) {
+	awaitStarted := false
+
 	defer func() {
+		// QJS_Await consumes the promise reference on every terminal path.
+		if awaitStarted && v.handle != nil {
+			v.handle.raw = 0
+		}
+
 		if r := recover(); r != nil {
+			if trap := trapErrorFromPanic(r); trap != nil {
+				value = nil
+				err = fmt.Errorf("failed to await JS promise: %w", trap)
+
+				return
+			}
+
 			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
 				value = nil
 				err = fmt.Errorf("failed to await JS promise: %w", ctxErr)
@@ -640,6 +690,7 @@ func (v *Value) Await() (value *Value, err error) {
 		return nil, newInvalidJsInputErr("Promise", v)
 	}
 
+	awaitStarted = true
 	result := v.Call("QJS_Await", v.Ctx(), v.Raw())
 
 	return normalizeJsValue(v.context, result)
@@ -715,6 +766,10 @@ func (v *Value) Bytes() []byte {
 }
 
 func (v *Value) String() string {
+	if v != nil && v.goErr != nil {
+		return v.goErr.Error()
+	}
+
 	result := v.Call("QJS_ToCString", v.Ctx(), v.Raw())
 	defer result.handle.Free()
 
@@ -861,7 +916,15 @@ func (v *Value) New(args ...*Value) *Value {
 }
 
 func (v *Value) newErrorValue(err error) (result *Value) {
-	if v == nil || v.context == nil || v.context.runtime.moduleClosed() {
+	if v == nil || v.context == nil {
+		return nil
+	}
+
+	if v.context.runtime.poisoned() {
+		return v.context.newGoErrorValue(err)
+	}
+
+	if v.context.runtime.moduleClosed() {
 		return nil
 	}
 
@@ -874,8 +937,28 @@ func (v *Value) newErrorValue(err error) (result *Value) {
 	return v.context.NewError(err)
 }
 
+func (c *Context) newGoErrorValue(err error) *Value {
+	return &Value{
+		context: c,
+		handle:  NewHandle(c.runtime, 0),
+		goErr:   err,
+	}
+}
+
 // CallConstructor calls the constructor with the given arguments.
-func (v *Value) CallConstructor(args ...*Value) *Value {
+func (v *Value) CallConstructor(args ...*Value) (result *Value) {
+	defer func() {
+		if r := recover(); r != nil {
+			if trap := trapErrorFromPanic(r); trap != nil {
+				result = v.newErrorValue(trap)
+
+				return
+			}
+
+			panic(r)
+		}
+	}()
+
 	if err := v.context.runtime.beginExecution(); err != nil {
 		return v.newErrorValue(err)
 	}
@@ -889,7 +972,7 @@ func (v *Value) CallConstructor(args ...*Value) *Value {
 	defer v.context.FreeHandle(argvPtr)
 
 	jsCallArgs := []uint64{v.Ctx(), v.Raw(), argc, argvPtr}
-	result := v.Call("JS_CallConstructor", jsCallArgs...)
+	result = v.Call("JS_CallConstructor", jsCallArgs...)
 
 	if err := v.context.runtime.executionError(); err != nil {
 		if v.context.HasException() {

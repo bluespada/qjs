@@ -58,6 +58,10 @@ func (r *Runtime) resetExecutionWindow() {
 // window has already been interrupted or its deadline has passed,
 // beginExecution returns the error without entering a new window.
 func (r *Runtime) beginExecution() error {
+	if err := r.trapError(); err != nil {
+		return err
+	}
+
 	if r.execDepth == 0 {
 		r.resetExecutionWindow()
 	}
@@ -165,7 +169,7 @@ func (r *Runtime) interruptError() error {
 	case interruptReasonContext:
 		if r.option.Context != nil {
 			if err := r.option.Context.Err(); err != nil {
-				return err
+				return fmt.Errorf("context error: %w", err)
 			}
 		}
 

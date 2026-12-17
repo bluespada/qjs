@@ -6,6 +6,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+
+	"github.com/tetratelabs/wazero"
 )
 
 const (
@@ -29,6 +31,8 @@ const (
 	JsEvalFlagBackTraceBarrier = (1 << 6)
 	// JsEvalFlagAsync enables top-level await (global scope only).
 	JsEvalFlagAsync = (1 << 7)
+	// JsEvalFlagModuleNamespace returns the module namespace instead of the default export.
+	JsEvalFlagModuleNamespace = (1 << 8)
 )
 
 type Option struct {
@@ -51,12 +55,18 @@ type Option struct {
 	ProxyFunction    any
 	Stdout           io.Writer
 	Stderr           io.Writer
+	// RandSource supplies WASI random_get bytes for modules that import it.
+	RandSource io.Reader
 	// FS mounts a read-only filesystem at "/" in place of CWD. DisableFS removes
 	// filesystem access and wins over FS and CWD. DisableClock drops the wall
 	// clock, monotonic clock, and sleep host functions.
 	FS           fs.FS
 	DisableFS    bool
 	DisableClock bool
+	// ConfigureModule customizes the wazero module config after qjs defaults.
+	// It runs for shared and dedicated runtimes; do not change the module name
+	// in shared runtimes. Returning nil keeps the previous configuration.
+	ConfigureModule func(wazero.ModuleConfig) wazero.ModuleConfig
 }
 
 // EvalOption configures JavaScript evaluation behavior in QuickJS context.
@@ -122,6 +132,15 @@ func TypeGlobal() EvalOptionFunc {
 func TypeModule() EvalOptionFunc {
 	return func(o *EvalOption) {
 		o.flags |= JsEvalTypeModule
+	}
+}
+
+// ModuleNamespace returns the module namespace object instead of the default
+// export during module evaluation (TypeModule). Global evaluation, Load, and
+// compile-only evaluation ignore it.
+func ModuleNamespace() EvalOptionFunc {
+	return func(o *EvalOption) {
+		o.flags |= JsEvalFlagModuleNamespace
 	}
 }
 

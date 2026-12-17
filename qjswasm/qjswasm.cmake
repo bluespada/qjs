@@ -156,6 +156,13 @@ target_link_options(qjswasm PRIVATE
     "LINKER:--export=malloc"
     "LINKER:--export=free"
     "LINKER:--export=initialize"
+
+    # The stack lives in linear memory when placed first. Reserve the stack and
+    # the remaining initial memory explicitly on the target: directory-level
+    # add_link_options after add_executable do not apply here.
+    "LINKER:--stack-first"
+    "LINKER:-z,stack-size=8388608"
+    "LINKER:--initial-memory=9699328"
 )
 
 target_compile_options(qjswasm PRIVATE "-fvisibility=default")
@@ -182,6 +189,3 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)  # enables -flto for clang/wasm-ld
 
 add_compile_options(-O3 -DNDEBUG)
 add_link_options(-O3)
-
-add_link_options("LINKER:--stack-first")
-add_link_options("LINKER:--initial-memory=1310720") # 20 pages

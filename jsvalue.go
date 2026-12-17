@@ -32,6 +32,10 @@ func isJSFloat64Tag(tag int32) bool {
 }
 
 func (v *Value) tag() int32 {
+	if v != nil && v.goErr != nil {
+		return jsTagUndefined
+	}
+
 	return jsValueTag(v.Raw())
 }
 

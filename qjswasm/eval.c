@@ -270,6 +270,12 @@ static JSValue qjs_eval_module(JSContext *ctx, QJSEvalOptions opts)
 
     JSModuleDef *module_def = JS_VALUE_GET_PTR(module_val);
     JSValue ns = JS_GetModuleNamespace(ctx, module_def);
+    if (opts.eval_flags & QJS_EVAL_FLAG_MODULE_NAMESPACE)
+    {
+        JS_FreeValue(ctx, result);
+        return ns;
+    }
+
     JSAtom default_atom = JS_NewAtom(ctx, "default");
     JSValue default_export = JS_GetProperty(ctx, ns, default_atom);
     JS_FreeAtom(ctx, default_atom);

@@ -30,6 +30,13 @@ func load(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err e
 
 	defer func() {
 		if r := recover(); r != nil {
+			if trap := trapErrorFromPanic(r); trap != nil {
+				value = nil
+				err = fmt.Errorf("failed to load %s: %w", file, trap)
+
+				return
+			}
+
 			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
 				value = nil
 				err = fmt.Errorf("failed to load %s: %w", file, ctxErr)
@@ -65,6 +72,13 @@ func eval(c *Context, file string, flags ...EvalOptionFunc) (value *Value, err e
 
 	defer func() {
 		if r := recover(); r != nil {
+			if trap := trapErrorFromPanic(r); trap != nil {
+				value = nil
+				err = fmt.Errorf("failed to evaluate %s: %w", file, trap)
+
+				return
+			}
+
 			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
 				value = nil
 				err = fmt.Errorf("failed to evaluate %s: %w", file, ctxErr)
@@ -98,6 +112,13 @@ func compile(c *Context, file string, flags ...EvalOptionFunc) (out []byte, err 
 
 	defer func() {
 		if r := recover(); r != nil {
+			if trap := trapErrorFromPanic(r); trap != nil {
+				out = nil
+				err = fmt.Errorf("failed to compile %s: %w", file, trap)
+
+				return
+			}
+
 			if ctxErr := contextErrorFromPanic(r); ctxErr != nil {
 				out = nil
 				err = fmt.Errorf("failed to compile %s: %w", file, ctxErr)

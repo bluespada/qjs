@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	stdruntime "runtime"
 	"runtime/debug"
@@ -64,6 +65,10 @@ var (
 // is documented as not goroutine safe, and host callbacks invoked from inside wasm
 // re-enter Go on the same goroutine, so a plain mutex would deadlock on the first
 // synchronous SetFunc call.
+type runtimeTrap struct {
+	err error
+}
+
 type Runtime struct {
 	wrt        wazero.Runtime
 	module     api.Module
@@ -75,6 +80,7 @@ type Runtime struct {
 	context    *Context
 	registry   *ProxyRegistry
 	freed      atomic.Bool
+	trap       atomic.Pointer[runtimeTrap]
 	sharedName string
 	funcs      map[string][]api.Function
 
@@ -108,12 +114,48 @@ func moduleConfig(option Option, name string) wazero.ModuleConfig {
 	switch {
 	case option.DisableFS:
 	case option.FS != nil:
-		config = config.WithFSConfig(wazero.NewFSConfig().WithFSMount(option.FS, "/"))
+		config = config.WithFSConfig(wazero.NewFSConfig().WithFSMount(readOnlyFS{fsys: option.FS}, "/"))
 	default:
 		config = config.WithFSConfig(wazero.NewFSConfig().WithDirMount(option.CWD, "/"))
 	}
 
+	if option.RandSource != nil {
+		config = config.WithRandSource(option.RandSource)
+	}
+
+	if option.ConfigureModule != nil {
+		if configured := option.ConfigureModule(config); configured != nil {
+			config = configured
+		}
+	}
+
 	return config
+}
+
+// readOnlyFS hides io.Writer and io.WriterAt from wazero's fs.FS adapter.
+type readOnlyFS struct {
+	fsys fs.FS
+}
+
+type readOnlyFile struct {
+	fs.File
+}
+
+type readOnlyDir struct {
+	fs.ReadDirFile
+}
+
+func (r readOnlyFS) Open(name string) (fs.File, error) {
+	file, err := r.fsys.Open(name)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", name, err)
+	}
+
+	if dir, ok := file.(fs.ReadDirFile); ok {
+		return readOnlyDir{ReadDirFile: dir}, nil
+	}
+
+	return readOnlyFile{File: file}, nil
 }
 
 func moduleKey(moduleBytes []byte) compiledModuleKey {
@@ -467,6 +509,12 @@ func (r *Runtime) FreeQJSRuntime() {
 		return
 	}
 
+	// A trapped wasm module may have an unbalanced shadow stack; any call into
+	// it, including QuickJS cleanup, can trap again and panic teardown.
+	if r.poisoned() {
+		return
+	}
+
 	defer func() {
 		err := AnyToError(recover())
 		if err != nil {
@@ -559,6 +607,10 @@ func (r *Runtime) Call(name string, args ...uint64) *Handle {
 
 // Malloc allocates memory in the WebAssembly linear memory and return a pointer to it.
 func (r *Runtime) Malloc(size uint64) uint64 {
+	if r.poisoned() {
+		panic(r.trapError())
+	}
+
 	ptrs, err := r.malloc.Call(r.context, size)
 	if err != nil {
 		panic(fmt.Errorf("failed to allocate memory: %w", err))
@@ -569,7 +621,7 @@ func (r *Runtime) Malloc(size uint64) uint64 {
 
 // FreeHandle releases memory allocated in WebAssembly linear memory.
 func (r *Runtime) FreeHandle(ptr uint64) {
-	if r.moduleClosed() {
+	if r.moduleClosed() || r.poisoned() {
 		return
 	}
 
@@ -580,7 +632,7 @@ func (r *Runtime) FreeHandle(ptr uint64) {
 
 // FreeJsValue frees a JavaScript value in the QuickJS runtime.
 func (r *Runtime) FreeJsValue(val uint64) {
-	if r.moduleClosed() {
+	if r.moduleClosed() || r.poisoned() {
 		return
 	}
 
@@ -632,7 +684,10 @@ func (r *Runtime) initializeRuntime() error {
 
 	if r.needsInterruptHandler() {
 		if r.module.ExportedFunction("QJS_EnableInterruptHandler") == nil {
-			return errors.New("execution timeout or context cancellation requires a wasm module exporting QJS_EnableInterruptHandler")
+			return errors.New(
+				"execution timeout or context cancellation requires a wasm module " +
+					"exporting QJS_EnableInterruptHandler",
+			)
 		}
 
 		r.interruptID = interruptSeq.Add(1)
@@ -712,6 +767,10 @@ func (r *Runtime) call(name string, args ...uint64) uint64 {
 }
 
 func (r *Runtime) callWithContext(ctx context.Context, name string, args ...uint64) uint64 {
+	if r.poisoned() {
+		return 0
+	}
+
 	r.beginCall()
 	defer r.endExecution()
 
@@ -724,8 +783,12 @@ func (r *Runtime) callWithContext(ctx context.Context, name string, args ...uint
 
 	results, err := fn.Call(ctx, args...)
 	if err != nil {
-		stack := debug.Stack()
-		panic(fmt.Errorf("failed to call %s: %w\nstack: %s", name, err, stack))
+		if contextErr := contextErrorFromPanic(err); contextErr != nil {
+			stack := debug.Stack()
+			panic(fmt.Errorf("failed to call %s: %w\nstack: %s", name, err, stack))
+		}
+
+		panic(r.recordTrap(name, err))
 	}
 
 	if len(results) == 0 {
@@ -733,6 +796,47 @@ func (r *Runtime) callWithContext(ctx context.Context, name string, args ...uint
 	}
 
 	return results[0]
+}
+
+func (r *Runtime) trapError() error {
+	if r == nil {
+		return nil
+	}
+
+	state := r.trap.Load()
+	if state == nil {
+		return nil
+	}
+
+	return fmt.Errorf("%w: %w", ErrRuntimePoisoned, state.err)
+}
+
+func (r *Runtime) poisoned() bool {
+	return r != nil && r.trap.Load() != nil
+}
+
+func (r *Runtime) recordTrap(name string, err error) error {
+	state := &runtimeTrap{
+		err: fmt.Errorf("%w: failed to call %s: %w", ErrWasmTrap, name, err),
+	}
+	if r.trap.CompareAndSwap(nil, state) {
+		return state.err
+	}
+
+	return r.trapError()
+}
+
+func trapErrorFromPanic(r any) error {
+	err, ok := r.(error)
+	if !ok {
+		return nil
+	}
+
+	if errors.Is(err, ErrWasmTrap) || errors.Is(err, ErrRuntimePoisoned) {
+		return err
+	}
+
+	return nil
 }
 
 func (r *Runtime) acquireFunc(name string) api.Function {
@@ -807,6 +911,12 @@ func (p *Pool) Get() (*Runtime, error) {
 // If the pool is full, the runtime is closed to prevent resource leaks.
 func (p *Pool) Put(rt *Runtime) {
 	if rt == nil {
+		return
+	}
+
+	if rt.poisoned() {
+		rt.Close()
+
 		return
 	}
 
