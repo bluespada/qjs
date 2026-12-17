@@ -19,6 +19,8 @@ QJS is a CGO-Free, modern, secure JavaScript runtime for Go applications, built 
 
 QJS allows you to run JavaScript code safely and efficiently, with full support for ES2023 features, async/await, and Go-JS interoperability.
 
+> **Fork notice:** QJS is a fork of [fastschema/qjs](https://github.com/fastschema/qjs), maintained at [bluespada/qjs](https://github.com/bluespada/qjs).
+
 ## Features
 
 - **JavaScript ES6+ Support**: Full ES2023 compatibility via QuickJS (NG fork).
@@ -912,6 +914,7 @@ Built on the shoulders of giants:
 - **[QuickJS](https://bellard.org/quickjs/)** by Fabrice Bellard - The elegant JavaScript engine.
 - **[Wazero](https://wazero.io/)** - Pure Go WebAssembly runtime.
 - **[QuickJS-NG](https://github.com/quickjs-ng/quickjs)** - Maintained QuickJS fork.
+- **[fastschema/qjs](https://github.com/fastschema/qjs)** - The upstream project this repository forks.
 
 ---
 
