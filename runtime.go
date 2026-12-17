@@ -39,6 +39,7 @@ type compiledModuleKey struct {
 }
 
 type sharedRuntimeState struct {
+	mu       sync.Mutex
 	runtime  wazero.Runtime
 	compiled map[compiledModuleKey]wazero.CompiledModule
 }
@@ -184,43 +185,49 @@ func createGlobalCompiledModule(
 	cacheDir string,
 	qjsBytes []byte,
 ) (wazero.RuntimeConfig, error) {
-	compilationMutex.Lock()
-	defer compilationMutex.Unlock()
-
 	currentKey := moduleKey(qjsBytes)
 
-	if !cachePrimed || cachedBytesKey != currentKey ||
-		cachedCloseOnContextDone != closeOnContextDone ||
-		cachedCacheDir != cacheDir ||
-		disableBuildCache {
-		var cache wazero.CompilationCache
-		var err error
-		if cacheDir == "" {
-			cache = wazero.NewCompilationCache()
-		} else if cache, err = wazero.NewCompilationCacheWithDir(cacheDir); err != nil {
-			return nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
-		}
+	compilationMutex.Lock()
+	if !disableBuildCache && cachePrimed &&
+		cachedBytesKey == currentKey &&
+		cachedCloseOnContextDone == closeOnContextDone &&
+		cachedCacheDir == cacheDir {
+		runtimeConfig := cachedRuntimeConfig
+		compilationMutex.Unlock()
 
-		runtimeConfig := wazero.
-			NewRuntimeConfig().
-			WithCompilationCache(cache).
-			WithCloseOnContextDone(closeOnContextDone)
-		wrt := wazero.NewRuntimeWithConfig(ctx, runtimeConfig)
-		// The throwaway runtime only primes the shared compilation cache.
-		defer func() { _ = wrt.Close(ctx) }()
+		return runtimeConfig, nil
+	}
+	compilationMutex.Unlock()
 
-		if _, err = wrt.CompileModule(compilationContext(ctx), qjsBytes); err != nil {
-			return nil, fmt.Errorf("failed to compile qjs module: %w", err)
-		}
-
-		cachedRuntimeConfig = runtimeConfig
-		cachePrimed = true
-		cachedBytesKey = currentKey
-		cachedCloseOnContextDone = closeOnContextDone
-		cachedCacheDir = cacheDir
+	var cache wazero.CompilationCache
+	var err error
+	if cacheDir == "" {
+		cache = wazero.NewCompilationCache()
+	} else if cache, err = wazero.NewCompilationCacheWithDir(cacheDir); err != nil {
+		return nil, fmt.Errorf("failed to create compilation cache with dir %s: %w", cacheDir, err)
 	}
 
-	return cachedRuntimeConfig, nil
+	runtimeConfig := wazero.
+		NewRuntimeConfig().
+		WithCompilationCache(cache).
+		WithCloseOnContextDone(closeOnContextDone)
+	wrt := wazero.NewRuntimeWithConfig(ctx, runtimeConfig)
+	// The throwaway runtime only primes the shared compilation cache.
+	defer func() { _ = wrt.Close(ctx) }()
+
+	if _, err = wrt.CompileModule(compilationContext(ctx), qjsBytes); err != nil {
+		return nil, fmt.Errorf("failed to compile qjs module: %w", err)
+	}
+
+	compilationMutex.Lock()
+	cachedRuntimeConfig = runtimeConfig
+	cachePrimed = true
+	cachedBytesKey = currentKey
+	cachedCloseOnContextDone = closeOnContextDone
+	cachedCacheDir = cacheDir
+	compilationMutex.Unlock()
+
+	return runtimeConfig, nil
 }
 
 func ensureSharedRuntime(
@@ -230,10 +237,17 @@ func ensureSharedRuntime(
 	moduleKey compiledModuleKey,
 ) (wazero.Runtime, wazero.CompiledModule, error) {
 	sharedRuntimeMutex.Lock()
-	defer sharedRuntimeMutex.Unlock()
-
 	state := sharedRuntimes[key]
 	if state == nil {
+		state = &sharedRuntimeState{}
+		sharedRuntimes[key] = state
+	}
+	sharedRuntimeMutex.Unlock()
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	if state.runtime == nil {
 		runtimeConfig := wazero.NewRuntimeConfig().WithCloseOnContextDone(key.closeOnContextDone)
 		if key.cacheDir != "" {
 			cache, err := wazero.NewCompilationCacheWithDir(key.cacheDir)
@@ -267,11 +281,8 @@ func ensureSharedRuntime(
 			return nil, nil, fmt.Errorf("failed to setup host module: %w", err)
 		}
 
-		state = &sharedRuntimeState{
-			runtime:  wrt,
-			compiled: make(map[compiledModuleKey]wazero.CompiledModule),
-		}
-		sharedRuntimes[key] = state
+		state.runtime = wrt
+		state.compiled = make(map[compiledModuleKey]wazero.CompiledModule)
 	}
 
 	if compiled := state.compiled[moduleKey]; compiled != nil {
@@ -642,9 +653,9 @@ func (r *Runtime) NewStringHandle(v string) *Handle {
 	ptr := r.Malloc(uint64(len(v) + 1))
 
 	// Write string data
-	r.mem.MustWrite(uint32(ptr), []byte(v))
-	// Add null terminator
-	r.mem.MustWrite(uint32(ptr)+uint32(len(v)), []byte{0})
+	if err := r.mem.WriteString(uint32(ptr), v); err != nil {
+		panic(err)
+	}
 
 	return NewHandle(r, ptr)
 }

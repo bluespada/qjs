@@ -102,8 +102,10 @@ func (tracker *Tracker[T]) GoMapToJs(
 	rval reflect.Value,
 ) (*Value, error) {
 	return withJSObject(c, func(obj *Value) error {
-		for _, key := range rval.MapKeys() {
-			value := rval.MapIndex(key)
+		iter := rval.MapRange()
+		for iter.Next() {
+			key := iter.Key()
+			value := iter.Value()
 
 			var keyStr string
 			if key.Kind() == reflect.String {

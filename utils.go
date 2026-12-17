@@ -7,6 +7,8 @@ import (
 	"strings"
 )
 
+var jsonUnmarshalerType = reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
+
 func Min(a, b int) int {
 	if a < b {
 		return a
@@ -21,9 +23,7 @@ func IsImplementError(rtype reflect.Type) bool {
 
 // IsImplementsJSONUnmarshaler checks if a type implements json.Unmarshaler.
 func IsImplementsJSONUnmarshaler(t reflect.Type) bool {
-	unmarshalerType := reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
-
-	return t.Implements(unmarshalerType) || reflect.PointerTo(t).Implements(unmarshalerType)
+	return t.Implements(jsonUnmarshalerType) || reflect.PointerTo(t).Implements(jsonUnmarshalerType)
 }
 
 // GetGoTypeName creates a descriptive string for complex types.

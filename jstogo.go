@@ -244,12 +244,37 @@ func jsSetToGoWithContext[T any](
 		return v, newJsToGoErr(input, nil, "Set")
 	}
 
+	_, sample := createTemp(samples...)
+	targetType := reflect.TypeOf(sample)
 	setVal := input.ToSet()
 
-	arrayVal := setVal.ToArray()
-	defer arrayVal.Free()
+	if targetType != nil && targetType.Kind() != reflect.Interface &&
+		targetType.Kind() != reflect.Slice && targetType.Kind() != reflect.Array {
+		arrayVal := setVal.ToArray()
+		defer arrayVal.Free()
 
-	return jsArrayToGoWithContext(tracker, arrayVal.Value, samples...)
+		return jsArrayToGoWithContext(tracker, arrayVal.Value, samples...)
+	}
+
+	var values []*Value
+	setVal.ForEach(func(value *Value) {
+		values = append(values, value)
+	})
+	defer func() {
+		for _, value := range values {
+			value.Free()
+		}
+	}()
+
+	converter := &JsArrayToGoConverter[T]{
+		tracker:    tracker,
+		input:      input,
+		sequence:   valueSequence{source: input, values: values},
+		sample:     sample,
+		targetType: targetType,
+	}
+
+	return converter.Convert()
 }
 
 func jsArrayToGoWithContext[T any](

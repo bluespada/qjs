@@ -145,13 +145,7 @@ func compile(c *Context, file string, flags ...EvalOptionFunc) (out []byte, err 
 		return nil, err
 	}
 
-	bytecodeBytes := packed.BytesOwned()
-
-	// Bytecode: Create independent copy to avoid memory corruption
-	bytes := make([]byte, len(bytecodeBytes))
-	copy(bytes, bytecodeBytes)
-
-	return bytes, nil
+	return packed.BytesOwned(), nil
 }
 
 // normalizePackedResult handles helpers that return a packed pointer (uint64_t *)

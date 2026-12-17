@@ -708,10 +708,8 @@ func (v *Value) IsSet() bool {
 
 // IsGlobalInstanceOf checks if the value is an instance of the given global constructor.
 func (v *Value) IsGlobalInstanceOf(name string) bool {
-	ctor := v.context.Global().GetPropertyStr(name)
-	defer ctor.Free()
-
-	if ctor.IsUndefined() {
+	ctor := v.context.globalConstructor(name)
+	if ctor == nil {
 		return false
 	}
 

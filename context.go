@@ -12,9 +12,10 @@ import (
 type Context struct {
 	context.Context
 
-	handle  *Handle
-	runtime *Runtime
-	global  *Value
+	handle       *Handle
+	runtime      *Runtime
+	global       *Value
+	constructors map[string]*Value
 }
 
 func (c *Context) Call(name string, args ...uint64) *Value {
@@ -98,6 +99,27 @@ func (c *Context) Global() *Value {
 	}
 
 	return c.global
+}
+
+func (c *Context) globalConstructor(name string) *Value {
+	if c.constructors == nil {
+		c.constructors = make(map[string]*Value)
+	}
+
+	if ctor, ok := c.constructors[name]; ok {
+		return ctor
+	}
+
+	ctor := c.Global().GetPropertyStr(name)
+	if ctor.IsUndefined() {
+		ctor.Free()
+
+		return nil
+	}
+
+	c.constructors[name] = ctor
+
+	return ctor
 }
 
 // SetFunc sets a function with given name in the global object.
@@ -423,15 +445,13 @@ func createJsCallArgs(c *Context, args ...*Value) (uint64, uint64) {
 
 	argc := uint64(len(args))
 	if argc > 0 {
-		argvBytes := make([]byte, Uint64ByteSize*argc)
+		argvSize := Uint64ByteSize * argc
+		argvPtr = c.Malloc(argvSize)
+		argvBytes := c.MemRead(uint32(argvPtr), argvSize)
 		for i, v := range args {
 			// WASM: Pack 64-bit JSValue handles in little-endian format
 			binary.LittleEndian.PutUint64(argvBytes[i*Uint64ByteSize:], v.Raw())
 		}
-
-		// WASM: Allocate and write argument array to memory
-		argvPtr = c.Malloc(uint64(len(argvBytes)))
-		c.MemWrite(uint32(argvPtr), argvBytes)
 	}
 
 	return argc, argvPtr

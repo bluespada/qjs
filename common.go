@@ -150,7 +150,6 @@ func (fm *FieldMapper) processFields(
 ) {
 	for i := range structType.NumField() {
 		field := structType.Field(i)
-		fieldIndices := append(append([]int{}, indexPrefix...), i)
 
 		// Handle non-embedded fields
 		if !field.Anonymous {
@@ -165,7 +164,7 @@ func (fm *FieldMapper) processFields(
 
 			// Respect Go's field promotion: shallowest field wins
 			if !seen[fieldName] {
-				fieldMap[fieldName] = FieldPath{indices: fieldIndices, field: field}
+				fieldMap[fieldName] = FieldPath{indices: extendFieldPath(indexPrefix, i), field: field}
 				seen[fieldName] = true
 			}
 
@@ -180,9 +179,17 @@ func (fm *FieldMapper) processFields(
 
 		if fieldType.Kind() == reflect.Struct {
 			// Process fields from embedded struct
-			fm.processFields(fieldType, fieldIndices, seen, fieldMap)
+			fm.processFields(fieldType, extendFieldPath(indexPrefix, i), seen, fieldMap)
 		}
 	}
+}
+
+func extendFieldPath(prefix []int, index int) []int {
+	path := make([]int, len(prefix)+1)
+	copy(path, prefix)
+	path[len(prefix)] = index
+
+	return path
 }
 
 // getJSONFieldName extracts the JSON field name from struct tags.
@@ -190,13 +197,13 @@ func (fm *FieldMapper) getJSONFieldName(field reflect.StructField) string {
 	fieldName := field.Name
 
 	if tag := field.Tag.Get("json"); tag != "" {
-		parts := strings.Split(tag, ",")
-		if parts[0] == "-" {
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "-" {
 			return "" // Skip this field
 		}
 
-		if parts[0] != "" {
-			fieldName = parts[0]
+		if name != "" {
+			fieldName = name
 		}
 	}
 
@@ -320,10 +327,42 @@ func (nc *JsNumericToGoConverter) Convert(floatVal float64) (any, error) {
 	return result, nil
 }
 
+type jsSequence interface {
+	Len() int64
+	Get(index int64) *Value
+	Source() *Value
+}
+
+type arraySequence struct {
+	*Array
+}
+
+func (s arraySequence) Source() *Value {
+	return s.Value
+}
+
+type valueSequence struct {
+	source *Value
+	values []*Value
+}
+
+func (s valueSequence) Len() int64 {
+	return int64(len(s.values))
+}
+
+func (s valueSequence) Get(index int64) *Value {
+	return s.values[index]
+}
+
+func (s valueSequence) Source() *Value {
+	return s.source
+}
+
 // JsArrayToGoConverter handles array conversions with better error handling and performance.
 type JsArrayToGoConverter[T any] struct {
 	tracker    *Tracker[uint64]
 	input      *Value
+	sequence   jsSequence
 	targetType reflect.Type
 	sample     T
 }
@@ -345,31 +384,35 @@ func NewJsArrayToGoConverter[T any](input *Value, samples ...T) *JsArrayToGoConv
 func (ac *JsArrayToGoConverter[T]) Convert() (T, error) {
 	var zero T
 
-	jsArray, err := ac.input.ToArray()
-	if err != nil {
-		return zero, newJsToGoErr(ac.input, err, "Array")
+	if ac.sequence == nil {
+		jsArray, err := ac.input.ToArray()
+		if err != nil {
+			return zero, newJsToGoErr(ac.input, err, "Array")
+		}
+
+		ac.sequence = arraySequence{Array: jsArray}
 	}
 
-	jsLen := jsArray.Len()
+	jsLen := ac.sequence.Len()
 	if ac.targetType == nil || ac.targetType.Kind() == reflect.Interface {
-		return ac.convertToInterface(jsArray, jsLen)
+		return ac.convertToInterface(ac.sequence, jsLen)
 	}
 
 	switch ac.targetType.Kind() {
 	case reflect.Slice:
-		return ac.convertToSlice(jsArray, jsLen)
+		return ac.convertToSlice(ac.sequence, jsLen)
 	case reflect.Array:
-		return ac.convertToArray(jsArray, jsLen)
+		return ac.convertToArray(ac.sequence, jsLen)
 	default:
-		return ac.convertViaJSON(jsArray)
+		return ac.convertViaJSON(ac.sequence.Source())
 	}
 }
 
-func (ac *JsArrayToGoConverter[T]) convertToInterface(jsArray *Array, jsLen int64) (T, error) {
+func (ac *JsArrayToGoConverter[T]) convertToInterface(seq jsSequence, jsLen int64) (T, error) {
 	result := make([]any, 0, jsLen)
 
 	for i := range jsLen {
-		jsElem := jsArray.Get(i)
+		jsElem := seq.Get(i)
 
 		goElem, convErr := toGoValue[any](ac.tracker, jsElem)
 
@@ -379,7 +422,7 @@ func (ac *JsArrayToGoConverter[T]) convertToInterface(jsArray *Array, jsLen int6
 
 		if convErr != nil {
 			return ac.sample, newJsToGoErr(
-				jsArray.Value,
+				seq.Source(),
 				convErr,
 				fmt.Sprintf("array/set element at index %d", int(i)),
 			)
@@ -393,12 +436,12 @@ func (ac *JsArrayToGoConverter[T]) convertToInterface(jsArray *Array, jsLen int6
 	return resultT, nil
 }
 
-func (ac *JsArrayToGoConverter[T]) convertToSlice(jsArray *Array, jsLen int64) (T, error) {
+func (ac *JsArrayToGoConverter[T]) convertToSlice(seq jsSequence, jsLen int64) (T, error) {
 	elemType := ac.targetType.Elem()
 	sliceValue := reflect.MakeSlice(ac.targetType, 0, int(jsLen))
 
 	for i := range jsLen {
-		jsElem := jsArray.Get(i)
+		jsElem := seq.Get(i)
 		elemSample := reflect.New(elemType).Elem().Interface()
 		goElem, convErr := toGoValue(ac.tracker, jsElem, elemSample)
 
@@ -408,7 +451,7 @@ func (ac *JsArrayToGoConverter[T]) convertToSlice(jsArray *Array, jsLen int64) (
 
 		if convErr != nil {
 			return ac.sample, newJsToGoErr(
-				jsArray.Value,
+				seq.Source(),
 				convErr,
 				fmt.Sprintf("array/set element at index %d", int(i)),
 			)
@@ -423,7 +466,7 @@ func (ac *JsArrayToGoConverter[T]) convertToSlice(jsArray *Array, jsLen int64) (
 	return sliceT, nil
 }
 
-func (ac *JsArrayToGoConverter[T]) convertToArray(jsArray *Array, jsLen int64) (T, error) {
+func (ac *JsArrayToGoConverter[T]) convertToArray(seq jsSequence, jsLen int64) (T, error) {
 	elemType := ac.targetType.Elem()
 	goArrayLen := ac.targetType.Len()
 	goArrayValue := reflect.New(ac.targetType).Elem()
@@ -433,7 +476,7 @@ func (ac *JsArrayToGoConverter[T]) convertToArray(jsArray *Array, jsLen int64) (
 	}
 
 	for i := range jsLen {
-		jsElem := jsArray.Get(i)
+		jsElem := seq.Get(i)
 		elemSample := reflect.New(elemType).Elem().Interface()
 		goElem, convErr := toGoValue(ac.tracker, jsElem, elemSample)
 
@@ -443,7 +486,7 @@ func (ac *JsArrayToGoConverter[T]) convertToArray(jsArray *Array, jsLen int64) (
 
 		if convErr != nil {
 			return ac.sample, newJsToGoErr(
-				jsArray.Value,
+				seq.Source(),
 				convErr,
 				fmt.Sprintf("array/set element at index %d", int(i)),
 			)
@@ -466,8 +509,8 @@ func (ac *JsArrayToGoConverter[T]) convertElementValue(goElem any, elemType refl
 	return reflect.ValueOf(goElem)
 }
 
-func (ac *JsArrayToGoConverter[T]) convertViaJSON(jsArray *Array) (T, error) {
-	jsonString, err := jsArray.JSONStringify()
+func (ac *JsArrayToGoConverter[T]) convertViaJSON(source *Value) (T, error) {
+	jsonString, err := source.JSONStringify()
 	if err != nil {
 		return ac.sample, newJsStringifyErr("array", err)
 	}
