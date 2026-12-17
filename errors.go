@@ -45,19 +45,7 @@ var (
 )
 
 func combineErrors(errs ...error) error {
-	if len(errs) == 0 {
-		return nil
-	}
-
-	var errStr string
-
-	for _, err := range errs {
-		if err != nil {
-			errStr += err.Error() + "\n"
-		}
-	}
-
-	return errors.New(errStr)
+	return errors.Join(errs...)
 }
 
 func newMaxLengthExceededErr(request uint, maxLen int64, index int) error {

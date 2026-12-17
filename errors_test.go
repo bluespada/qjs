@@ -18,17 +18,14 @@ func TestCombineErrors(t *testing.T) {
 	t.Run("single error", func(t *testing.T) {
 		err := errors.New("test error")
 		result := combineErrors(err)
-		assert.Error(t, result)
-		assert.Contains(t, result.Error(), "test error")
+		assert.EqualError(t, result, "test error")
 	})
 
 	t.Run("multiple errors", func(t *testing.T) {
 		err1 := errors.New("error 1")
 		err2 := errors.New("error 2")
 		result := combineErrors(err1, err2)
-		assert.Error(t, result)
-		assert.Contains(t, result.Error(), "error 1")
-		assert.Contains(t, result.Error(), "error 2")
+		assert.EqualError(t, result, "error 1\nerror 2")
 	})
 
 	t.Run("mixed nil and non-nil errors", func(t *testing.T) {
@@ -36,16 +33,21 @@ func TestCombineErrors(t *testing.T) {
 		var err2 error // nil
 		err3 := errors.New("error 3")
 		result := combineErrors(err1, err2, err3)
-		assert.Error(t, result)
-		assert.Contains(t, result.Error(), "error 1")
-		assert.Contains(t, result.Error(), "error 3")
+		assert.EqualError(t, result, "error 1\nerror 3")
+	})
+
+	t.Run("preserves wrapped error identity", func(t *testing.T) {
+		err1 := errors.New("error 1")
+		err2 := errors.New("error 2")
+		result := combineErrors(err1, err2)
+		assert.ErrorIs(t, result, err1)
+		assert.ErrorIs(t, result, err2)
 	})
 
 	t.Run("all nil errors", func(t *testing.T) {
 		var err1, err2, err3 error // all nil
 		result := combineErrors(err1, err2, err3)
-		assert.Error(t, result)
-		assert.Equal(t, "", result.Error()) // When all errors are nil, empty string
+		assert.NoError(t, result)
 	})
 }
 
