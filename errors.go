@@ -41,6 +41,7 @@ var (
 	ErrExecutionTimeout          = errors.New("execution timed out")
 	ErrWasmTrap                  = errors.New("wasm trap")
 	ErrRuntimePoisoned           = errors.New("runtime is poisoned after a wasm trap")
+	ErrNoWasmBytes               = errors.New("no QuickJS wasm bytes configured")
 )
 
 func combineErrors(errs ...error) error {

@@ -2,7 +2,6 @@ package qjs
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -17,9 +16,6 @@ import (
 	"github.com/tetratelabs/wazero/experimental"
 	wsp1 "github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 )
-
-//go:embed qjs.wasm
-var wasmBytes []byte
 
 var (
 	// Dedicated runtimes use a shared compilation cache. wazero 1.12 ties function
@@ -159,7 +155,8 @@ func (r readOnlyFS) Open(name string) (fs.File, error) {
 }
 
 func moduleKey(moduleBytes []byte) compiledModuleKey {
-	if len(moduleBytes) == len(wasmBytes) && &moduleBytes[0] == &wasmBytes[0] {
+	def := defaultWasmBytes()
+	if len(moduleBytes) > 0 && len(moduleBytes) == len(def) && &moduleBytes[0] == &def[0] {
 		return compiledModuleKey{isDefault: true}
 	}
 
@@ -185,17 +182,10 @@ func createGlobalCompiledModule(
 	closeOnContextDone bool,
 	disableBuildCache bool,
 	cacheDir string,
-	quickjsWasmBytes ...[]byte,
+	qjsBytes []byte,
 ) (wazero.RuntimeConfig, error) {
 	compilationMutex.Lock()
 	defer compilationMutex.Unlock()
-
-	var qjsBytes []byte
-	if len(quickjsWasmBytes) > 0 && len(quickjsWasmBytes[0]) > 0 {
-		qjsBytes = quickjsWasmBytes[0]
-	} else {
-		qjsBytes = wasmBytes
-	}
 
 	currentKey := moduleKey(qjsBytes)
 
@@ -319,12 +309,7 @@ func sharedFuncProxy(
 	return proxy(ctx, module, jsCtx, thisVal, argc, argv)
 }
 
-func newSharedRuntimeInstance(option Option, proxyRegistry *ProxyRegistry) (*Runtime, error) {
-	moduleBytes := wasmBytes
-	if len(option.QuickJSWasmBytes) > 0 {
-		moduleBytes = option.QuickJSWasmBytes
-	}
-
+func newSharedRuntimeInstance(option Option, proxyRegistry *ProxyRegistry, moduleBytes []byte) (*Runtime, error) {
 	key := sharedRuntimeKey{
 		closeOnContextDone: option.CloseOnContextDone,
 		cacheDir:           option.CacheDir,
@@ -398,8 +383,13 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		return nil, fmt.Errorf("failed to get runtime options: %w", err)
 	}
 
+	moduleBytes, err := resolveWasmBytes(option)
+	if err != nil {
+		return nil, err
+	}
+
 	if canUseSharedRuntime(option, customProxy) {
-		return newSharedRuntimeInstance(option, proxyRegistry)
+		return newSharedRuntimeInstance(option, proxyRegistry, moduleBytes)
 	}
 
 	runtimeConfig, err := createGlobalCompiledModule(
@@ -407,7 +397,7 @@ func New(options ...Option) (runtime *Runtime, err error) {
 		option.CloseOnContextDone,
 		option.DisableBuildCache,
 		option.CacheDir,
-		option.QuickJSWasmBytes,
+		moduleBytes,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create global compiled module: %w", err)
@@ -427,11 +417,6 @@ func New(options ...Option) (runtime *Runtime, err error) {
 	// wazero 1.12 resolves import signatures by per-store FunctionTypeID, so a
 	// CompiledModule from another runtime carries foreign type IDs and fails
 	// instantiation. Compile on this runtime; the shared cache makes it a hit.
-	moduleBytes := wasmBytes
-	if len(option.QuickJSWasmBytes) > 0 {
-		moduleBytes = option.QuickJSWasmBytes
-	}
-
 	instanceModule, err := runtime.wrt.CompileModule(option.Context, moduleBytes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to compile qjs module for runtime: %w", err)

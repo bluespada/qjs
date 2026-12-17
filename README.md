@@ -701,6 +701,7 @@ import "github.com/bluespada/qjs"
 
 ```go
 // Runtime Management
+qjs.SetDefaultWasmBytes(wasm)            // Set default wasm before creating runtimes
 rt, err := qjs.New(options...)           // Create runtime
 rt.Close()                               // Cleanup runtime
 ctx.Eval(filename, code, flags...)        // Execute JavaScript
@@ -761,6 +762,8 @@ type Option struct {
 ```
 
 `ConfigureModule` runs after qjs applies its defaults (start functions, stdio, clock, filesystem, and random source), so it can add or override wazero module settings such as environment variables and arguments. It applies to both shared and dedicated runtimes. Do not change the module name in shared runtimes, because host callbacks are dispatched by module name. Returning nil keeps the previous configuration. Arguments set through `WithArgs` are visible to JavaScript as `scriptArgs`.
+
+`QuickJSWasmBytes` replaces the bundled module for a single runtime. `SetDefaultWasmBytes` sets the process-wide default and must be called before creating runtimes. Builds with `-tags qjs_external_wasm` omit the bundled `qjs.wasm` and return `ErrNoWasmBytes` from `New` until bytes are supplied.
 
 `FS` mounts an `fs.FS` read-only at `/`. `DisableFS` removes filesystem access and takes precedence over `FS` and `CWD`. `DisableClock` replaces the host clock with wazero's deterministic fake clock. `RandSource` is only consumed when the wasm module imports `wasi_snapshot_preview1.random_get`; the bundled `qjs.wasm` does not.
 
@@ -838,6 +841,29 @@ make build
 # Run tests
 go test ./...
 ```
+
+### Custom WebAssembly builds
+
+`make build` links an 8 MiB wasm stack by default. Override it with `QJS_WASM_STACK_SIZE` (must be a multiple of 65536 bytes); initial memory is computed as stack size plus 1,310,720 bytes:
+
+```bash
+make build QJS_WASM_STACK_SIZE=4194304
+```
+
+To use your own wasm without the bundled copy, embed it in your application and pass it with `qjs.Option{QuickJSWasmBytes: wasm}`, or set it once with `qjs.SetDefaultWasmBytes(wasm)` and build with `-tags qjs_external_wasm`. The tagged build omits the bundled `qjs.wasm` (~1.01 MiB), so `qjs.New()` returns `ErrNoWasmBytes` until bytes are supplied:
+
+```go
+//go:embed my-qjs.wasm
+var myQJS []byte
+
+func init() { qjs.SetDefaultWasmBytes(myQJS) }
+```
+
+```bash
+go build -tags qjs_external_wasm
+```
+
+Custom wasm must export the functions the runtime expects. Modules used with `MaxExecutionTime` or context cancellation must also export `QJS_EnableInterruptHandler`.
 
 **Code Standards:**
 - Follow standard Go conventions (`gofmt`, `golangci-lint`).

@@ -23,6 +23,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
     )
 endif()
 
+set(QJS_WASM_STACK_SIZE 8388608 CACHE STRING "QuickJS wasm C stack size in bytes")
+if(QJS_WASM_STACK_SIZE LESS 65536)
+    message(FATAL_ERROR "QJS_WASM_STACK_SIZE must be at least 65536 bytes")
+endif()
+math(EXPR _QJS_WASM_STACK_REMAINDER "${QJS_WASM_STACK_SIZE} % 65536")
+if(NOT _QJS_WASM_STACK_REMAINDER EQUAL 0)
+    message(FATAL_ERROR "QJS_WASM_STACK_SIZE must be a multiple of 65536 bytes")
+endif()
+math(EXPR QJS_WASM_INITIAL_MEMORY "${QJS_WASM_STACK_SIZE} + 1310720")
+
 # Optional debug flag for runtime address randomization
 option(QJS_DEBUG_RUNTIME_ADDRESS "Enable runtime address randomization debugging" OFF)
 if(QJS_DEBUG_RUNTIME_ADDRESS)
@@ -161,8 +171,8 @@ target_link_options(qjswasm PRIVATE
     # the remaining initial memory explicitly on the target: directory-level
     # add_link_options after add_executable do not apply here.
     "LINKER:--stack-first"
-    "LINKER:-z,stack-size=8388608"
-    "LINKER:--initial-memory=9699328"
+    "LINKER:-z,stack-size=${QJS_WASM_STACK_SIZE}"
+    "LINKER:--initial-memory=${QJS_WASM_INITIAL_MEMORY}"
 )
 
 target_compile_options(qjswasm PRIVATE "-fvisibility=default")

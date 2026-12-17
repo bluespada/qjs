@@ -1,6 +1,7 @@
 .PHONY: build build-debug clean
 
 WASI_SDK_PATH ?= /opt/wasi-sdk
+QJS_WASM_STACK_SIZE ?= 8388608
 # wasi-sdk <=23 ships share/cmake/wasi-sdk.cmake (wasip1 by default).
 # wasi-sdk >=24 splits it; p2/p3 target wasip2/wasip3, which wazero cannot load.
 WASI_TOOLCHAIN := $(firstword $(wildcard \
@@ -16,6 +17,7 @@ build:
 		cmake -B build \
 				-DQJS_BUILD_LIBC=ON \
 				-DQJS_BUILD_CLI_WITH_MIMALLOC=OFF \
+				-DQJS_WASM_STACK_SIZE=$(QJS_WASM_STACK_SIZE) \
 				-DCMAKE_TOOLCHAIN_FILE=$(WASI_TOOLCHAIN) \
 				-DCMAKE_PROJECT_INCLUDE=../qjswasm.cmake
 		@echo "Building qjs target..."
@@ -33,6 +35,7 @@ build-debug:
 				-DQJS_BUILD_LIBC=ON \
 				-DQJS_BUILD_CLI_WITH_MIMALLOC=OFF \
 				-DQJS_DEBUG_RUNTIME_ADDRESS=ON \
+				-DQJS_WASM_STACK_SIZE=$(QJS_WASM_STACK_SIZE) \
 				-DCMAKE_TOOLCHAIN_FILE=$(WASI_TOOLCHAIN) \
 				-DCMAKE_PROJECT_INCLUDE=../qjswasm.cmake
 		@echo "Building qjs target..."
