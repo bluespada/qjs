@@ -581,6 +581,34 @@ func TestMem_Strings(t *testing.T) {
 	})
 }
 
+func TestMem_ReadString_AvailableMemoryClamp(t *testing.T) {
+	t.Run("should_return_string_when_maxlen_equals_available_memory", func(t *testing.T) {
+		runtime, _ := setupRuntime(t)
+		mem := runtime.Mem()
+		ptr := allocateMemoryPtr(t, runtime, 4)
+		require.NoError(t, mem.WriteString(ptr, "abc"))
+		maxLen := mem.Size() - ptr
+
+		got, err := mem.ReadString(ptr, maxLen)
+
+		require.NoError(t, err)
+		assert.Equal(t, "abc", got)
+	})
+
+	t.Run("should_return_string_when_maxlen_exceeds_available_memory", func(t *testing.T) {
+		runtime, _ := setupRuntime(t)
+		mem := runtime.Mem()
+		ptr := allocateMemoryPtr(t, runtime, 4)
+		require.NoError(t, mem.WriteString(ptr, "abc"))
+		maxLen := mem.Size()
+
+		got, err := mem.ReadString(ptr, maxLen)
+
+		require.NoError(t, err)
+		assert.Equal(t, "abc", got)
+	})
+}
+
 func TestMem_Pointers(t *testing.T) {
 	runtime, _ := setupRuntime(t)
 
