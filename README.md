@@ -254,6 +254,8 @@ if err != nil {
 log.Println("Awaited value:", val.String())
 ```
 
+`Await()` consumes the promise reference on both success and failure. Do not use the promise after awaiting it; a later `Free()` is a no-op.
+
 **Top level await**
 
 ```go
@@ -392,6 +394,23 @@ fmt.Printf("Power: %.0f\n", result.GetPropertyStr("power").Float64())
 fmt.Printf("Circle Area: %.2f\n", result.GetPropertyStr("circleArea").Float64())
 fmt.Printf("Default Add: %.d\n", result.GetPropertyStr("defaultAdd").Int32())
 result.Free()
+```
+
+By default, module evaluation returns the module's `default` export when it has one, and `undefined` otherwise. Pass `qjs.ModuleNamespace()` to get the module namespace object instead, which exposes named exports and `default`. `ModuleNamespace()` only applies to module evaluation with `TypeModule`; global scripts, `Load`, and compile-only evaluation ignore it:
+
+```go
+ns, err := ctx.Eval("math-utils.js",
+	qjs.Code(`export const add = (a, b) => a + b; export default { add };`),
+	qjs.TypeModule(),
+	qjs.ModuleNamespace(),
+)
+if err != nil {
+	log.Fatal("Module eval error:", err)
+}
+defer ns.Free()
+
+add := ns.GetPropertyStr("add")
+defer add.Free()
 ```
 
 ### Bytecode Compilation
@@ -719,14 +738,33 @@ qjs.ToJSValue(ctx, goValue)             // Convert Go value to JS (auto-detects 
 
 ```go
 type Option struct {
-    CWD                string  // Working directory
-    MaxStackSize       int     // Stack size limit
-    MemoryLimit        int     // Memory usage limit  
-    MaxExecutionTime   int     // Execution timeout
-    GCThreshold        int     // GC trigger threshold
-    CacheDir           string  // Compilation cache directory
+    CWD                string        // Working directory
+    StartFunctionName  string        // Module start function to invoke
+    Context            context.Context // Cancellation context
+    CloseOnContextDone bool          // Close the wasm module when Context is done
+    DisableBuildCache  bool          // Use a dedicated runtime and disable the build cache
+    CacheDir           string        // Compilation cache directory
+    MemoryLimit        int           // QuickJS heap limit
+    MaxStackSize       int           // QuickJS JavaScript stack limit
+    MaxExecutionTime   int           // Per-call timeout in milliseconds
+    GCThreshold        int           // GC trigger threshold
+    QuickJSWasmBytes   []byte        // Custom QuickJS wasm module
+    ProxyFunction      any           // Custom host callback proxy
+    Stdout             io.Writer     // Module stdout
+    Stderr             io.Writer     // Module stderr
+    RandSource         io.Reader     // WASI random_get source for modules that import it
+    FS                 fs.FS         // Read-only filesystem mounted at "/" in place of CWD
+    DisableFS          bool          // Remove filesystem access (wins over FS and CWD)
+    DisableClock       bool          // Remove wall/monotonic clock and sleep host functions
+    ConfigureModule    func(wazero.ModuleConfig) wazero.ModuleConfig
 }
 ```
+
+`ConfigureModule` runs after qjs applies its defaults (start functions, stdio, clock, filesystem, and random source), so it can add or override wazero module settings such as environment variables and arguments. It applies to both shared and dedicated runtimes. Do not change the module name in shared runtimes, because host callbacks are dispatched by module name. Returning nil keeps the previous configuration. Arguments set through `WithArgs` are visible to JavaScript as `scriptArgs`.
+
+`FS` mounts an `fs.FS` read-only at `/`. `DisableFS` removes filesystem access and takes precedence over `FS` and `CWD`. `DisableClock` replaces the host clock with wazero's deterministic fake clock. `RandSource` is only consumed when the wasm module imports `wasi_snapshot_preview1.random_get`; the bundled `qjs.wasm` does not.
+
+A wasm trap during `Eval`, `Load`, `Compile`, `Invoke`, `InvokeJS`, `Await`, or `CallConstructor` is returned as an error wrapping `ErrWasmTrap` (or as an Error `Value` from `CallConstructor`) and poisons the runtime. Later calls return an error wrapping `ErrRuntimePoisoned`, and `Close()` skips wasm cleanup so teardown cannot panic.
 
 ## Performance & Security
 
@@ -739,9 +777,10 @@ type Option struct {
 
 **Security**
 
-- **Complete filesystem isolation** (unless explicitly configured).
-- **No network access** from JavaScript (unless explicitly allowed).
-- **Memory safe** - no buffer overflows.
+- **Filesystem access is restricted only when configured**: by default `CWD` is mounted read-write at `/` for `std` file APIs. Set `DisableFS: true` to remove filesystem access, or `FS` to mount a read-only `fs.FS` at `/`.
+- **Randomness is deterministic by default**: wazero's WASI random source is deterministic unless `RandSource` is set, and the bundled wasm does not import `random_get`.
+- **No network access** from JavaScript with the bundled module and default options.
+- **WebAssembly isolates host memory**.
 - **No CGO attack surface**.
 - **Deterministic resource cleanup**.
 
