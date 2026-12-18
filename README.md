@@ -32,6 +32,10 @@ QJS allows you to run JavaScript code safely and efficiently, with full support 
 - **Memory Safety**: Memory-safe execution environment with configurable limits.
 - **No CGO Dependencies**: Pure Go implementation with WebAssembly.
 
+## Documentation
+
+- [docs/README.md](docs/README.md) links the architecture, conversion and ownership, sandbox, and additional example guides.
+
 ## Benchmarks
 
 ### Factorial Calculation
@@ -67,6 +71,42 @@ Computing factorial(10) 1,000,000 times
 | Duration (seconds) | 78.349s | 97.240s | **72.004s** |
 
 *Benchmarks run on AMD Ryzen 7 7840HS, 32GB RAM, Linux*
+
+### Benchmark-jsr run on maintainer laptop
+
+*Benchmarks run on the maintainer's laptop machine: AMD Ryzen 7 5825U with Radeon Graphics, 16 logical CPUs, Linux, Go 1.27.5, GOMAXPROCS=16, using the benchmark-jsr harness. Speed is relative to bluespada/qjs.*
+
+#### Factorial Calculation
+
+Computing factorial(10) 1,000,000 times
+
+| Iteration | fastschema/qjs | bluespada/qjs | goja | sobek | modernc/quickjs | otto |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 2.355s | 1.645s | 2.518s | 2.445s | 2.172s | 32.158s |
+| 2 | 2.481s | 1.654s | 2.566s | 2.397s | 2.140s | 32.068s |
+| 3 | 2.544s | 1.623s | 2.456s | 2.388s | 2.175s | 32.106s |
+| 4 | 1.721s | 1.623s | 2.443s | 2.398s | 2.159s | 32.030s |
+| 5 | 1.716s | 1.629s | 2.450s | 2.389s | 2.164s | 32.233s |
+| Average | 2.164s | 1.635s | 2.487s | 2.404s | 2.162s | 32.119s |
+| Total | 10.818s | 8.174s | 12.433s | 12.018s | 10.811s | 160.594s |
+| Speed | 1.32x | 1.00x | 1.52x | 1.47x | 1.32x | 19.65x |
+
+#### AreWeFastYet V8-V7
+
+| Metric | fastschema/qjs | bluespada/qjs | goja | sobek | modernc/quickjs | otto |
+| --- | --- | --- | --- | --- | --- | --- |
+| Richards | 152 | 157 | 126 | 123 | 124 | 15.1 |
+| DeltaBlue | 168 | 169 | 149 | 154 | 144 | 15.7 |
+| Crypto | 126 | 154 | 76.5 | 80.9 | 91.8 | 17.4 |
+| RayTrace | 167 | 239 | 163 | 172 | 274 | 50.9 |
+| EarleyBoyer | 303 | 353 | 320 | 326 | 351 | 59.6 |
+| RegExp | 50.3 | 75.2 | 146 | 146 | 116 | - |
+| Splay | 615 | 715 | 682 | 695 | 746 | 135 |
+| NavierStokes | 211 | 346 | 126 | 126 | 240 | 28.3 |
+| Score (version 7) | 179 | 224 | 177 | 180 | 206 | incomplete |
+| Duration (seconds) | 172.862s | 134.338s | 171.591s | 167.786s | 142.733s | 643.416s |
+
+*Otto does not complete the V8 RegExp suite, so its score is incomplete.*
 
 ## Example Usage
 
@@ -167,7 +207,7 @@ func main() {
 	// Precompile the script to bytecode
 	byteCode := must(ctx.Compile("script.js", qjs.Code(script), qjs.TypeModule()))
 	// Use a pool of runtimes for concurrent requests
-	pool := qjs.NewPool(3, &qjs.Option{}, func(r *qjs.Runtime) error {
+	pool := qjs.NewPool(3, qjs.Option{}, func(r *qjs.Runtime) error {
 		results := must(r.Context().Eval("script.js", qjs.Bytecode(byteCode), qjs.TypeModule()))
 		// Store the exported functions in the global object for easy access
 		r.Context().Global().SetPropertyStr("handlers", results)
@@ -479,7 +519,7 @@ goFuncWithContext := func(c context.Context, num int) int {
 }
 
 // Convert Go function to JavaScript function
-jsFuncWithContext, err := qjs.ToJSValue(ctx, goFuncWithContext)
+jsFuncWithContext, err := qjs.ToJsValue(ctx, goFuncWithContext)
 if err != nil {
 	log.Fatal("Func conversion error:", err)
 }
@@ -550,7 +590,7 @@ func main() {
 
 	ctx.Global().SetPropertyStr("goInt", ctx.NewInt32(55))
 	ctx.Global().SetPropertyStr("goString", ctx.NewString("Hello, World!"))
-	jsUser, err := qjs.ToJSValue(ctx, User{ID: 1, Name: "Alice", Age: 25})
+	jsUser, err := qjs.ToJsValue(ctx, User{ID: 1, Name: "Alice", Age: 25})
 	if err != nil {
 		log.Fatalf("Failed to convert User to JS value: %v", err)
 	}
@@ -571,7 +611,7 @@ func main() {
 	}
 	defer result.Free()
 
-	goPost, err := qjs.JsValueToGo[Post](result)
+	goPost, err := qjs.ToGoValue[Post](result)
 	if err != nil {
 		log.Fatalf("Failed to convert JS value to Post: %v", err)
 	}
@@ -617,7 +657,7 @@ func main() {
 		return nil
 	}
 	// Create a pool with 3 runtimes
-	pool := qjs.NewPool(3, &qjs.Option{}, setupFunc)
+	pool := qjs.NewPool(3, qjs.Option{}, setupFunc)
 	numWorkers := 5
 	numTasks := 3
 	var wg sync.WaitGroup
@@ -732,8 +772,8 @@ value.Free()                             // Release memory
 ...
 
 // ProxyValue Operations
-qjs.JsValueToGo[T](value)               // Extract Go value from ProxyValue
-qjs.ToJSValue(ctx, goValue)             // Convert Go value to JS (auto-detects ProxyValue need)
+qjs.ToGoValue[T](value)                 // Extract Go value from a JS or ProxyValue
+qjs.ToJsValue(ctx, goValue)             // Convert Go value to JS (auto-detects ProxyValue need)
 ...
 ```
 
@@ -769,7 +809,7 @@ type Option struct {
 
 `FS` mounts an `fs.FS` read-only at `/`. `DisableFS` removes filesystem access and takes precedence over `FS` and `CWD`. `DisableClock` replaces the host clock with wazero's deterministic fake clock. `RandSource` is only consumed when the wasm module imports `wasi_snapshot_preview1.random_get`; the bundled `qjs.wasm` does not.
 
-A wasm trap during `Eval`, `Load`, `Compile`, `Invoke`, `InvokeJS`, `Await`, or `CallConstructor` is returned as an error wrapping `ErrWasmTrap` (or as an Error `Value` from `CallConstructor`) and poisons the runtime. Later calls return an error wrapping `ErrRuntimePoisoned`, and `Close()` skips wasm cleanup so teardown cannot panic.
+A wasm trap during `Eval`, `Load`, `Compile`, `Invoke`, `InvokeJS`, `Await`, or `CallConstructor` is returned as an error wrapping `ErrWasmTrap` (or as an Error `Value` from `CallConstructor`) and poisons the runtime. Later calls return an error wrapping `ErrRuntimePoisoned`, and `Close()` skips the QuickJS cleanup call so teardown cannot panic while still closing the wazero module.
 
 ## Performance & Security
 
@@ -896,12 +936,18 @@ We'd love your help making QJS better! Here's how:
 4. Be specific about expected vs actual behavior.
 
 ## Roadmap
-Planned features and improvements:
-- Enhanced ProxyValue capabilities.
-- Improved GO-JS type conversions.
-- More examples and documentation.
-- Performance optimizations.
-- Node.js-like standard library.
+
+### Achieved
+
+- **Enhanced ProxyValue capabilities.** Registry-backed pass-through keeps Go values and function proxies intact across the JS boundary, with panic recovery and async callback support.
+- **Improved GO-JS type conversions.** Dedicated converters cover scalars, structs, maps, sets, arrays, typed arrays, ArrayBuffers, dates, BigInt, channels, functions, and JSON-unmarshaler fields.
+- **More examples and documentation.** README examples and reference sections cover async ownership, module namespaces, sandbox controls, custom wasm builds, pooling, and error handling. The [docs/](docs/README.md) guides cover architecture, conversion rules, ownership, sandbox limits, and a runnable host-bridge example.
+- **Performance optimizations.** Shared wazero runtimes, compilation caching, pooled exported functions, typed conversion fast paths, lower-allocation runtime and conversion paths, and a repeatable benchmark suite.
+
+### Planned
+
+- **Node.js-like standard library.** The bundled wasm exposes the QuickJS `qjs:std` and `qjs:os` modules, but there is no Node.js-compatible module layer for `fs`, `path`, `process`, or CommonJS.
+- Further performance work guided by the benchmark results.
 
 ## License
 
